@@ -1,0 +1,356 @@
+import crypto from 'node:crypto'
+import path from 'node:path'
+import { PermanentJobError, type JobHandler, type JobQueueLogger } from '../jobs/queue'
+import { atomicWriteFile, getShardedMediaPath } from '../jobs/workers'
+import type {
+  AsrConfig,
+  MediaAssetRecord,
+  MediaCategory,
+  MediaConfig,
+  MediaFileStatus,
+  MediaKind,
+  MediaReadyEvent,
+  VisionConfig,
+} from '../types'
+import {
+  AsyncSemaphore,
+  detectMediaFormat,
+  processImageForStorage,
+  type SharpLike,
+} from './transcode'
+
+export interface MediaIngestPayload {
+  mediaRefId: number
+  guildId: string
+  msgSeq?: number | null
+  forwardNodeId?: number | null
+  kind: Exclude<MediaKind, 'avatar'>
+  sourceUrl: string | null
+  fileName?: string | null
+  sizeBytes?: number | null
+  subType?: string | null
+  isBot: boolean
+  selfId: string
+  timestamp: number
+}
+
+export interface MediaIngestUpsertAssetInput {
+  sha256: string
+  category: MediaCategory
+  kind: MediaKind
+  mime: string | null
+  localPath: string | null
+  fileStatus: MediaFileStatus
+  sizeBytes: number | null
+  width?: number | null
+  height?: number | null
+  now?: number
+}
+
+export interface MediaIngestRepository {
+  getMediaAsset(sha256: string): MediaAssetRecord | null
+  upsertMediaAsset(asset: MediaIngestUpsertAssetInput): void
+  linkMessageMedia(mediaRefId: number, sha256: string, clearSourceUrl?: boolean): void
+  markMessageMediaFailed(mediaRefId: number): void
+}
+
+export interface MediaIngestClient {
+  getRecord?(file: string, outFormat?: string): Promise<{ url?: string; file?: string } | null>
+}
+
+export interface MediaIngestConfig {
+  mediaDir: string
+  media: MediaConfig
+  vision: Pick<VisionConfig, 'enabled' | 'triggerMode'>
+  asr: Pick<AsrConfig, 'enabled'>
+  analyzeBotMedia: boolean
+}
+
+export interface MediaIngestDeps {
+  config: MediaIngestConfig
+  repo: MediaIngestRepository
+  getClient?(selfId: string): MediaIngestClient | null | undefined
+  enqueueJob?(
+    type: 'vision_summary' | 'asr_transcribe',
+    payload: { sha256: string },
+    opts?: { priority?: number },
+  ): void
+  emitMediaReady?(event: MediaReadyEvent): void
+  fetchFn?: typeof globalThis.fetch
+  sharpFn?: SharpLike | null
+  semaphore?: AsyncSemaphore
+  logger?: JobQueueLogger
+  now?: () => number
+}
+
+export function shouldEnqueueVision(
+  kind: MediaKind,
+  isBot: boolean,
+  deps: Pick<MediaIngestDeps['config'], 'vision' | 'analyzeBotMedia'>,
+): boolean {
+  if (!deps.vision.enabled) return false
+  if (isBot && !deps.analyzeBotMedia) return false
+  if (deps.vision.triggerMode === 'on_demand') return false
+  if (kind !== 'image' && kind !== 'sticker' && kind !== 'animated') return false
+  if (deps.vision.triggerMode === 'non_sticker' && kind !== 'image') return false
+  return true
+}
+
+export function shouldEnqueueAsr(
+  kind: MediaKind,
+  isBot: boolean,
+  deps: Pick<MediaIngestDeps['config'], 'asr' | 'analyzeBotMedia'>,
+): boolean {
+  if (!deps.asr.enabled) return false
+  if (isBot && !deps.analyzeBotMedia) return false
+  if (kind !== 'audio') return false
+  return true
+}
+
+function isHttpUrl(value: string | null | undefined): value is string {
+  if (typeof value !== 'string') return false
+  return /^https?:\/\//i.test(value.trim())
+}
+
+function normalizeTimestampMs(raw: number | undefined, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return fallback
+  return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)
+}
+
+function normalizeExt(fileName: string | null | undefined): string {
+  if (!fileName) return ''
+  return path.extname(fileName).replace(/^\.+/, '').trim().toLowerCase()
+}
+
+function checkPolicyAndLimit(payload: MediaIngestPayload, media: MediaConfig): number | null {
+  if (!media.enabled) return null
+
+  const declaredSize = typeof payload.sizeBytes === 'number' && payload.sizeBytes > 0 ? payload.sizeBytes : null
+  let kindLimit = media.maxDownloadBytes
+
+  switch (payload.kind) {
+    case 'audio': {
+      if (!media.downloadVoice) return null
+      kindLimit = media.maxVoiceMB * 1024 * 1024
+      if (declaredSize !== null && declaredSize > kindLimit) return null
+      break
+    }
+    case 'video': {
+      if (!media.downloadVideo) return null
+      kindLimit = media.maxVideoMB * 1024 * 1024
+      if (declaredSize !== null && declaredSize > kindLimit) return null
+      break
+    }
+    case 'file': {
+      if (!media.downloadFiles) return null
+      kindLimit = media.maxFileMB * 1024 * 1024
+      if (declaredSize !== null && declaredSize > kindLimit) return null
+      const ext = normalizeExt(payload.fileName)
+      const whitelist = new Set(
+        media.fileExtWhitelist.map((entry) => entry.replace(/^\.+/, '').trim().toLowerCase()),
+      )
+      if (!ext || !whitelist.has(ext)) return null
+      break
+    }
+    default:
+      break
+  }
+
+  return Math.min(kindLimit, media.maxDownloadBytes)
+}
+
+async function readResponseWithLimit(
+  response: Response,
+  maxBytes: number,
+  onOversize: () => void,
+): Promise<Buffer> {
+  const contentLengthHeader = response.headers.get('content-length')
+  if (contentLengthHeader) {
+    const contentLength = Number(contentLengthHeader)
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await response.body?.cancel?.().catch(() => undefined)
+      onOversize()
+      throw new PermanentJobError(
+        `Media Content-Length (${contentLength}) exceeds max allowed bytes (${maxBytes})`,
+      )
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader()
+    const chunks: Buffer[] = []
+    let total = 0
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        onOversize()
+        throw new PermanentJobError(
+          `Media download stream exceeds max allowed bytes (${maxBytes})`,
+        )
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+    }
+
+    return Buffer.concat(chunks, total)
+  }
+
+  const arr = await response.arrayBuffer()
+  if (arr.byteLength > maxBytes) {
+    onOversize()
+    throw new PermanentJobError(
+      `Media download (${arr.byteLength}) exceeds max allowed bytes (${maxBytes})`,
+    )
+  }
+  return Buffer.from(arr)
+}
+
+export function createMediaIngestHandler(deps: MediaIngestDeps): JobHandler<MediaIngestPayload> {
+  const fetchFn = deps.fetchFn ?? globalThis.fetch
+  const semaphore = deps.semaphore ?? new AsyncSemaphore(1)
+  const now = deps.now ?? (() => Date.now())
+
+  const maybeEnqueueAnalysis = (
+    sha256: string,
+    payload: MediaIngestPayload,
+    existing: MediaAssetRecord | null,
+  ): void => {
+    if (!deps.enqueueJob) return
+
+    if (shouldEnqueueVision(payload.kind, payload.isBot, deps.config)) {
+      if (!existing || (existing.vision_status !== 'done' && existing.vision_status !== 'pending')) {
+        deps.enqueueJob('vision_summary', { sha256 }, { priority: 2 })
+      }
+    }
+
+    if (shouldEnqueueAsr(payload.kind, payload.isBot, deps.config)) {
+      if (!existing || (existing.asr_status !== 'done' && existing.asr_status !== 'pending')) {
+        deps.enqueueJob('asr_transcribe', { sha256 }, { priority: 2 })
+      }
+    }
+  }
+
+  return async (payload) => {
+    const maxBytes = checkPolicyAndLimit(payload, deps.config.media)
+    if (maxBytes === null) {
+      return
+    }
+
+    // URL resolution
+    let targetUrl: string | null = isHttpUrl(payload.sourceUrl) ? payload.sourceUrl.trim() : null
+    if (!targetUrl && payload.kind === 'audio' && payload.fileName) {
+      const client = deps.getClient?.(payload.selfId)
+      if (client?.getRecord) {
+        const rec = await client.getRecord(payload.fileName, 'mp3')
+        if (isHttpUrl(rec?.url)) {
+          targetUrl = rec.url.trim()
+        } else if (isHttpUrl(rec?.file)) {
+          targetUrl = rec.file.trim()
+        }
+      }
+    }
+
+    if (!targetUrl) {
+      deps.repo.markMessageMediaFailed(payload.mediaRefId)
+      throw new PermanentJobError('No downloadable URL for media', 404)
+    }
+
+    // Download with size cap
+    const response = await fetchFn(targetUrl)
+    if (!response.ok) {
+      if (response.status === 403 || response.status === 404 || response.status === 410) {
+        deps.repo.markMessageMediaFailed(payload.mediaRefId)
+        throw new PermanentJobError(
+          `Media download failed with HTTP ${response.status}`,
+          response.status,
+        )
+      }
+      throw new Error(`Media download failed with HTTP ${response.status}`)
+    }
+
+    const rawData = await readResponseWithLimit(response, maxBytes, () => {
+      deps.repo.markMessageMediaFailed(payload.mediaRefId)
+    })
+
+    // Strict SHA-256 of raw downloaded bytes
+    const sha256 = crypto.createHash('sha256').update(rawData).digest('hex')
+    const nowMs = now()
+    const ts = normalizeTimestampMs(payload.timestamp, nowMs)
+
+    // Instant dedup hit
+    const existing = deps.repo.getMediaAsset(sha256)
+    if (existing && existing.file_status === 'stored') {
+      deps.repo.upsertMediaAsset({
+        sha256,
+        category: existing.category,
+        kind: existing.kind,
+        mime: existing.mime,
+        localPath: existing.local_path,
+        fileStatus: existing.file_status,
+        sizeBytes: existing.size_bytes,
+        width: existing.width,
+        height: existing.height,
+        now: nowMs,
+      })
+      deps.repo.linkMessageMedia(payload.mediaRefId, sha256, true)
+      maybeEnqueueAnalysis(sha256, payload, existing)
+      return
+    }
+
+    // New or previously evicted asset
+    const contentType = response.headers.get('content-type')
+    let buffer: Buffer
+    let ext: string
+    let mime: string
+    let width: number | null = null
+    let height: number | null = null
+
+    if (payload.kind === 'image' || payload.kind === 'sticker' || payload.kind === 'animated') {
+      const processed = await processImageForStorage(rawData, payload.kind, deps.config.media, {
+        sharpFn: deps.sharpFn,
+        semaphore,
+        contentType,
+        fileName: payload.fileName,
+      })
+      buffer = processed.buffer
+      ext = processed.ext
+      mime = processed.mime
+      width = processed.width
+      height = processed.height
+    } else {
+      const detected = detectMediaFormat(rawData, contentType, payload.fileName)
+      buffer = rawData
+      ext = detected.ext
+      mime = detected.mime
+    }
+
+    const localPath = getShardedMediaPath(deps.config.mediaDir, sha256, ext)
+    await atomicWriteFile(localPath, buffer)
+
+    deps.repo.upsertMediaAsset({
+      sha256,
+      category: 'chat',
+      kind: payload.kind,
+      mime,
+      localPath,
+      fileStatus: 'stored',
+      sizeBytes: buffer.length,
+      width,
+      height,
+      now: ts,
+    })
+    deps.repo.linkMessageMedia(payload.mediaRefId, sha256, true)
+    deps.emitMediaReady?.({
+      sha256,
+      kind: payload.kind,
+      category: 'chat',
+      fileStatus: 'stored',
+    })
+    maybeEnqueueAnalysis(sha256, payload, existing)
+  }
+}

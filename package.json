@@ -1,0 +1,48 @@
+{
+  "name": "koishi-plugin-iridium",
+  "version": "0.1.0",
+  "description": "Standalone QQ/OneBot group chat persistence & archive foundation service for Koishi",
+  "main": "./dist/index.js",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "koishi": {
+    "description": "QQ 群聊持久化与媒体归档底座服务 (ctx.iridium)"
+  },
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "peerDependencies": {
+    "koishi": "^4.18.0"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.0.0",
+    "sharp": "^0.33.5"
+  },
+  "optionalDependencies": {
+    "silk-wasm": "^3.6.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.11",
+    "@types/node": "^20.19.0",
+    "koishi": "^4.18.11",
+    "tsup": "^8.3.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.4"
+  },
+  "license": "MIT"
+}
