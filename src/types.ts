@@ -40,6 +40,8 @@ export interface MediaConfig {
   maxFileMB: number
   fileExtWhitelist: string[]
   maxDownloadBytes: number
+  downloadTimeoutMs?: number
+  allowPrivateUrls?: boolean
 }
 
 export interface VisionConfig {
@@ -127,6 +129,8 @@ export const DEFAULT_CONFIG: IridiumConfig = {
     maxFileMB: 5,
     fileExtWhitelist: ['pdf', 'md', 'txt', 'docx'],
     maxDownloadBytes: 20 * 1024 * 1024,
+    downloadTimeoutMs: 30_000,
+    allowPrivateUrls: false,
   },
   vision: {
     enabled: false,

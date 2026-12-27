@@ -52,7 +52,9 @@ export interface RetentionRepository {
   ): { deletedMessages: number; orphanMedia: EvictableMediaAsset[] }
   listOldestStoredChatMedia(limit: number): EvictableMediaAsset[]
   markMediaEvicting?(sha256: string): void
+  evictMediaAssetIfStatus?(sha256: string, expectedStatus: 'stored' | 'evicting'): boolean
   markMediaEvicted(sha256: string): void
+  pruneJobs?(doneCutoffMs: number, failedCutoffMs: number): number
 }
 
 export interface RetentionCleanerOptions {
@@ -129,27 +131,61 @@ export function getDirectoryBytes(dirPath: string): number {
   return total
 }
 
-async function safeUnlink(filePath: string | null, logger?: JobQueueLogger): Promise<number> {
+export async function getDirectoryBytesAsync(dirPath: string): Promise<number> {
+  let total = 0
+  let entries: fs.Dirent[]
+  try {
+    entries = await fsp.readdir(dirPath, { withFileTypes: true })
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return 0
+    }
+    throw err
+  }
+
+  for (const entry of entries) {
+    const fullPath = path.join(dirPath, entry.name)
+    if (entry.isDirectory()) {
+      total += await getDirectoryBytesAsync(fullPath)
+    } else if (entry.isFile()) {
+      try {
+        total += (await fsp.stat(fullPath)).size
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw err
+        }
+      }
+    }
+  }
+  return total
+}
+
+async function safeUnlink(
+  filePath: string | null,
+  mediaDir: string,
+  logger?: JobQueueLogger,
+): Promise<number> {
   if (!filePath) return 0
+  const resolved = path.isAbsolute(filePath) ? filePath : path.resolve(mediaDir, filePath)
   let size = 0
   try {
-    const stat = await fsp.stat(filePath)
+    const stat = await fsp.stat(resolved)
     size = stat.size
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
       return 0
     }
-    logger?.warn?.(`Failed to stat media file before eviction (${filePath}): ${String(err)}`)
+    logger?.warn?.(`Failed to stat media file before eviction (${resolved}): ${String(err)}`)
   }
 
   try {
-    await fsp.unlink(filePath)
+    await fsp.unlink(resolved)
     return size
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
       return 0
     }
-    logger?.warn?.(`Failed to delete media file (${filePath}): ${String(err)}`)
+    logger?.warn?.(`Failed to delete media file (${resolved}): ${String(err)}`)
     return 0
   }
 }
@@ -161,6 +197,7 @@ export class RetentionCleaner {
   private readonly preEvictAnalyze?: (asset: EvictableMediaAsset, signal: AbortSignal) => Promise<void>
   private readonly emitQuotaWarning?: (event: QuotaWarningEvent) => void
   private readonly logger?: JobQueueLogger
+  private runningPromise: Promise<CleanupResult> | null = null
 
   constructor(options: RetentionCleanerOptions) {
     this.config = options.config
@@ -183,11 +220,11 @@ export class RetentionCleaner {
   private async maybeAnalyzeBeforeEvict(
     asset: EvictableMediaAsset,
     counter: { count: number },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const cfg = this.config.analyzeBeforeEvict
-    if (!cfg?.enabled || !this.preEvictAnalyze) return
-    if (counter.count >= cfg.maxPerCleanup) return
-    if (!this.needsPreEvictAnalysis(asset)) return
+    if (!cfg?.enabled || !this.preEvictAnalyze) return false
+    if (counter.count >= cfg.maxPerCleanup) return false
+    if (!this.needsPreEvictAnalysis(asset)) return false
 
     counter.count += 1
     this.repo.markMediaEvicting?.(asset.sha256)
@@ -205,16 +242,48 @@ export class RetentionCleaner {
     } finally {
       clearTimeout(timer)
     }
+    return true
   }
 
-  async runOnce(now = Date.now()): Promise<CleanupResult> {
+  private async evictAssetSafely(
+    asset: EvictableMediaAsset,
+    preEvictCounter: { count: number },
+  ): Promise<{ evicted: boolean; freedBytes: number }> {
+    const markedEvicting = await this.maybeAnalyzeBeforeEvict(asset, preEvictCounter)
+    if (markedEvicting && asset.sha256 && this.repo.evictMediaAssetIfStatus) {
+      // Atomic CAS guard: if media_ingest concurrently re-stored the asset as 'stored', abort unlink!
+      const transitioned = this.repo.evictMediaAssetIfStatus(asset.sha256, 'evicting')
+      if (!transitioned) {
+        return { evicted: false, freedBytes: 0 }
+      }
+      const freedBytes = await safeUnlink(asset.local_path, this.config.mediaDir, this.logger)
+      return { evicted: true, freedBytes }
+    }
+
+    const freedBytes = await safeUnlink(asset.local_path, this.config.mediaDir, this.logger)
+    this.repo.markMediaEvicted(asset.sha256)
+    return { evicted: true, freedBytes }
+  }
+
+  runOnce(now = Date.now()): Promise<CleanupResult> {
+    if (this.runningPromise) {
+      return this.runningPromise
+    }
+    this.runningPromise = this.executeRun(now).finally(() => {
+      this.runningPromise = null
+    })
+    return this.runningPromise
+  }
+
+  private async executeRun(now: number): Promise<CleanupResult> {
     const { dbPath, mediaDir, maxSizeMB } = this.config
-    const totalBytesBefore = getDatabaseTotalBytes(dbPath) + getDirectoryBytes(mediaDir)
+    const totalBytesBefore = getDatabaseTotalBytes(dbPath) + (await getDirectoryBytesAsync(mediaDir))
     const preEvictCounter = { count: 0 }
 
     let expiredMessagesDeleted = 0
     let expiredMediaEvicted = 0
     let quotaMediaEvicted = 0
+    let freedInRun = 0
 
     // Step 1: Per-group maxDays expiration
     const guildIds = this.repo.listGuildIds()
@@ -228,27 +297,28 @@ export class RetentionCleaner {
         const assets = this.repo.findExpiredChatMedia(guildId, cutoff)
         for (const asset of assets) {
           if (asset.category === 'avatar') continue
-          await this.maybeAnalyzeBeforeEvict(asset, preEvictCounter)
-          await safeUnlink(asset.local_path, this.logger)
-          this.repo.markMediaEvicted(asset.sha256)
-          expiredMediaEvicted += 1
+          const res = await this.evictAssetSafely(asset, preEvictCounter)
+          if (res.evicted) {
+            expiredMediaEvicted += 1
+            freedInRun += res.freedBytes
+          }
         }
       } else {
         const { deletedMessages, orphanMedia } = this.repo.deleteExpiredMessages(guildId, cutoff)
         expiredMessagesDeleted += deletedMessages
         for (const asset of orphanMedia) {
           if (asset.category === 'avatar') continue
-          await this.maybeAnalyzeBeforeEvict(asset, preEvictCounter)
-          await safeUnlink(asset.local_path, this.logger)
-          this.repo.markMediaEvicted(asset.sha256)
+          const freed = await safeUnlink(asset.local_path, mediaDir, this.logger)
+          if (asset.sha256) this.repo.markMediaEvicted(asset.sha256)
           expiredMediaEvicted += 1
+          freedInRun += freed
         }
       }
     }
 
     // Step 2: Global maxSizeMB quota (evict oldest category='chat' media only; never delete text or avatars)
     const maxBytes = maxSizeMB > 0 ? maxSizeMB * 1024 * 1024 : 0
-    let currentBytes = getDatabaseTotalBytes(dbPath) + getDirectoryBytes(mediaDir)
+    let currentBytes = Math.max(0, totalBytesBefore - freedInRun)
 
     if (maxBytes > 0 && currentBytes > maxBytes) {
       const seen = new Set<string>()
@@ -263,22 +333,27 @@ export class RetentionCleaner {
 
         for (const asset of fresh) {
           if (asset.category === 'avatar') continue
-          await this.maybeAnalyzeBeforeEvict(asset, preEvictCounter)
-          const freed = await safeUnlink(asset.local_path, this.logger)
-          this.repo.markMediaEvicted(asset.sha256)
-          quotaMediaEvicted += 1
-          currentBytes -= freed
+          const res = await this.evictAssetSafely(asset, preEvictCounter)
+          if (res.evicted) {
+            quotaMediaEvicted += 1
+            currentBytes -= res.freedBytes
+          }
           if (currentBytes <= maxBytes) break
         }
       }
     }
 
-    // Step 3: Space reclamation
+    // Step 3: Space reclamation & completed job pruning
+    this.repo.pruneJobs?.(now - DAY_MS, now - 7 * DAY_MS)
     this.db.incrementalVacuum(200)
-    this.db.checkpoint('PASSIVE')
+    try {
+      this.db.checkpoint('TRUNCATE')
+    } catch {
+      this.db.checkpoint('PASSIVE')
+    }
 
     const dbBytes = getDatabaseTotalBytes(dbPath)
-    const mediaBytes = getDirectoryBytes(mediaDir)
+    const mediaBytes = await getDirectoryBytesAsync(mediaDir)
     const totalBytesAfter = dbBytes + mediaBytes
     let quotaExceededAfterCleanup = false
 

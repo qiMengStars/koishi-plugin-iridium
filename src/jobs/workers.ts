@@ -14,6 +14,7 @@ import type {
   StoredSegment,
 } from '../types'
 import { PermanentJobError, type JobHandler, type JobQueueLogger } from './queue'
+import { combineAbortSignals } from '../utils/runtime'
 
 export interface ForwardExpandPayload {
   rootMsgSeq: number
@@ -67,6 +68,7 @@ export interface ParsedMessageResult {
   replyToMsgId?: string | null
   replyToUserId?: string | null
   forwardIds?: string[]
+  mentions?: string[]
   links?: ParsedForwardLink[]
   mediaPlaceholders?: ParsedForwardMediaPlaceholder[]
 }
@@ -84,6 +86,7 @@ export interface InsertForwardNodeInput {
   plainText: string
   timestamp: number
   segments?: StoredSegment[]
+  mentions?: string[]
   links?: ParsedForwardLink[]
   mediaPlaceholders?: ParsedForwardMediaPlaceholder[]
 }
@@ -340,6 +343,7 @@ export function createPhase1JobHandlers(deps: WorkerDeps): Partial<Record<JobTyp
           plainText: parsed.plainText,
           timestamp: normalizeTimestampMs(normalized.time, fallbackNow),
           segments: parsed.segments,
+          mentions: parsed.mentions,
           links: parsed.links,
           mediaPlaceholders: parsed.mediaPlaceholders,
         })
@@ -402,10 +406,15 @@ export function createPhase1JobHandlers(deps: WorkerDeps): Partial<Record<JobTyp
       throw new PermanentJobError(`Sent message not found: ${payload.msgId}`, 404)
     }
 
-    await deps.ingestOneBotMessage(payload.selfId, msg, true)
+    const normalizedMsg: OneBotMessageEvent = {
+      ...msg,
+      group_id: msg.group_id ?? payload.guildId,
+      message_id: msg.message_id ?? payload.msgId,
+    }
+    await deps.ingestOneBotMessage(payload.selfId, normalizedMsg, true)
   }
 
-  const avatarCheck: JobHandler<AvatarCheckPayload> = async (payload) => {
+  const avatarCheck: JobHandler<AvatarCheckPayload> = async (payload, _job, externalSignal) => {
     const nowMs = now()
     const key = `${payload.entityType}:${payload.entityId}`
     const lastChecked = avatarThrottle.get(key)
@@ -414,36 +423,44 @@ export function createPhase1JobHandlers(deps: WorkerDeps): Partial<Record<JobTyp
     }
 
     const url = getAvatarUrl(payload.entityType, payload.entityId)
-    const response = await fetchFn(url)
-    if (!response.ok) {
-      if (response.status === 403 || response.status === 404 || response.status === 410) {
-        throw new PermanentJobError(
-          `Avatar fetch failed with HTTP ${response.status} for ${key}`,
-          response.status,
-        )
+    const { signal, cleanup } = combineAbortSignals(externalSignal, 30_000)
+    let data: Buffer
+    let contentType: string | null
+    try {
+      const response = await fetchFn(url, { signal })
+      if (!response.ok) {
+        if (response.status === 403 || response.status === 404 || response.status === 410) {
+          throw new PermanentJobError(
+            `Avatar fetch failed with HTTP ${response.status} for ${key}`,
+            response.status,
+          )
+        }
+        throw new Error(`Avatar fetch failed with HTTP ${response.status} for ${key}`)
       }
-      throw new Error(`Avatar fetch failed with HTTP ${response.status} for ${key}`)
+      contentType = response.headers.get('content-type')
+      data = Buffer.from(await response.arrayBuffer())
+    } finally {
+      cleanup()
     }
 
-    const data = Buffer.from(await response.arrayBuffer())
     const sha256 = crypto.createHash('sha256').update(data).digest('hex')
     const ts = normalizeTimestampMs(payload.timestamp, nowMs)
 
     const existing = deps.repo.getMediaAsset(sha256)
     if (!existing) {
-      const contentType = response.headers.get('content-type')
       const processed = deps.processAvatarImage
         ? await deps.processAvatarImage(data, contentType)
         : { ...detectImageFormat(data, contentType), buffer: data, width: null, height: null }
-      const localPath = getShardedMediaPath(deps.mediaDir, sha256, processed.ext)
-      await atomicWriteFile(localPath, processed.buffer)
+      const fullPath = getShardedMediaPath(deps.mediaDir, sha256, processed.ext)
+      const relativePath = path.relative(deps.mediaDir, fullPath).replace(/\\/g, '/')
+      await atomicWriteFile(fullPath, processed.buffer)
 
       deps.repo.upsertMediaAsset({
         sha256,
         category: 'avatar',
         kind: 'avatar',
         mime: processed.mime,
-        localPath,
+        localPath: relativePath,
         fileStatus: 'stored',
         sizeBytes: processed.buffer.length,
         width: processed.width ?? null,

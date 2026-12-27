@@ -555,8 +555,9 @@ describe('createMediaIngestHandler', () => {
     expect(asset).toBeDefined()
     expect(asset.file_status).toBe('stored')
     expect(asset.mime).toBe('image/webp')
-    expect(asset.local_path).toBe(getShardedMediaPath(mediaDir, expectedSha, 'webp'))
-    const diskBytes = await fs.readFile(asset.local_path!)
+    const expectedFullPath = getShardedMediaPath(mediaDir, expectedSha, 'webp')
+    expect(asset.local_path).toBe(`${expectedSha.slice(0, 2)}/${expectedSha.slice(2, 4)}/${expectedSha}.webp`)
+    const diskBytes = await fs.readFile(expectedFullPath)
     expect(diskBytes.length).toBe(asset.size_bytes)
     expect(links).toEqual([{ mediaRefId: 42, sha256: expectedSha, clearSourceUrl: true }])
     expect(events).toEqual([

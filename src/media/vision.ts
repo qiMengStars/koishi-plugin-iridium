@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { PermanentJobError, type JobHandler, type JobQueueLogger } from '../jobs/queue'
+import { isPermanentError, PermanentJobError, type JobHandler, type JobQueueLogger } from '../jobs/queue'
+import { combineAbortSignals, raceWithSignal } from '../utils/runtime'
 import type { AnalysisStatus, MediaAssetRecord, VisionConfig } from '../types'
 import type { RpmLimiter } from './rate-limit'
 
@@ -37,49 +38,6 @@ export interface VisionAnalyzerOptions {
 
 export function stripThinkingBlocks(text: string): string {
   return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
-}
-
-function combineAbortSignals(
-  external?: AbortSignal,
-  timeoutMs?: number,
-): { signal?: AbortSignal; cleanup: () => void } {
-  const signals: AbortSignal[] = []
-  if (external) signals.push(external)
-  if (timeoutMs !== undefined && timeoutMs > 0 && typeof AbortSignal.timeout === 'function') {
-    signals.push(AbortSignal.timeout(timeoutMs))
-  }
-
-  if (signals.length === 0) {
-    return { signal: undefined, cleanup: () => {} }
-  }
-  if (signals.length === 1) {
-    return { signal: signals[0], cleanup: () => {} }
-  }
-  if (typeof AbortSignal.any === 'function') {
-    return { signal: AbortSignal.any(signals), cleanup: () => {} }
-  }
-
-  const controller = new AbortController()
-  const cleanups: Array<() => void> = []
-  for (const sig of signals) {
-    if (sig.aborted) {
-      controller.abort(sig.reason)
-      return { signal: controller.signal, cleanup: () => {} }
-    }
-    const onAbort = () => {
-      if (!controller.signal.aborted) {
-        controller.abort(sig.reason)
-      }
-    }
-    sig.addEventListener('abort', onAbort, { once: true })
-    cleanups.push(() => sig.removeEventListener('abort', onAbort))
-  }
-  return {
-    signal: controller.signal,
-    cleanup: () => {
-      for (const fn of cleanups) fn()
-    },
-  }
 }
 
 function extractMessageContent(payload: unknown): string {
@@ -132,16 +90,20 @@ export class VisionAnalyzer {
     sha256: string,
     opts?: { signal?: AbortSignal; force?: boolean },
   ): Promise<string | null> {
+    if (!this.config.enabled) {
+      return Promise.resolve(null)
+    }
+
     const existing = this.inFlight.get(sha256)
     if (existing) {
-      return existing
+      return raceWithSignal(existing, opts?.signal)
     }
 
     const promise = this.runAnalyze(sha256, opts).finally(() => {
       this.inFlight.delete(sha256)
     })
     this.inFlight.set(sha256, promise)
-    return promise
+    return raceWithSignal(promise, opts?.signal)
   }
 
   private async runAnalyze(
@@ -183,7 +145,8 @@ export class VisionAnalyzer {
 
     this.repo.updateMediaAnalysis(sha256, { visionStatus: 'pending' })
 
-    const { signal, cleanup } = combineAbortSignals(opts?.signal, this.config.timeoutMs)
+    const { signal, cleanup } = combineAbortSignals(undefined, this.config.timeoutMs)
+    let statusFinalized = false
     try {
       if (this.limiter) {
         await this.limiter.acquire(signal)
@@ -195,6 +158,7 @@ export class VisionAnalyzer {
       const frames = rawFrames.slice(0, MAX_VISION_FRAMES)
 
       if (frames.length === 0) {
+        statusFinalized = true
         this.repo.updateMediaAnalysis(sha256, { visionStatus: 'failed' })
         return null
       }
@@ -237,6 +201,7 @@ export class VisionAnalyzer {
         const errSnippet = (await res.text().catch(() => '')).slice(0, 300)
         const message = `Vision API HTTP ${res.status}: ${errSnippet || res.statusText}`
         if (PERMANENT_HTTP_STATUSES.has(res.status)) {
+          statusFinalized = true
           this.repo.updateMediaAnalysis(sha256, { visionStatus: 'failed' })
           throw new PermanentJobError(message, res.status)
         }
@@ -246,16 +211,29 @@ export class VisionAnalyzer {
       const json = await res.json()
       const visionSummary = stripThinkingBlocks(extractMessageContent(json))
       if (!visionSummary) {
+        statusFinalized = true
         this.repo.updateMediaAnalysis(sha256, { visionStatus: 'failed' })
         this.logger?.warn?.(`Vision API returned empty summary for ${sha256}`)
         return null
       }
 
+      statusFinalized = true
       this.repo.updateMediaAnalysis(sha256, {
         visionSummary,
         visionStatus: 'done',
       })
       return visionSummary
+    } catch (err) {
+      if (!statusFinalized) {
+        try {
+          this.repo.updateMediaAnalysis(sha256, {
+            visionStatus: isPermanentError(err) ? 'failed' : 'none',
+          })
+        } catch {
+          // ignore DB error during shutdown
+        }
+      }
+      throw err
     } finally {
       cleanup()
     }
@@ -275,10 +253,10 @@ export class VisionAnalyzer {
 export function createVisionSummaryHandler(
   analyzer: VisionAnalyzer,
 ): JobHandler<{ sha256: string }> {
-  return async (payload) => {
+  return async (payload, _job, signal) => {
     if (!payload?.sha256) {
       throw new PermanentJobError('vision_summary job missing sha256')
     }
-    await analyzer.analyzeAsset(payload.sha256)
+    await analyzer.analyzeAsset(payload.sha256, { signal })
   }
 }

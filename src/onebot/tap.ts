@@ -20,7 +20,11 @@ interface SocketLike {
 function isSocketLike(value: unknown): value is SocketLike {
   if (!value || typeof value !== 'object') return false
   const obj = value as Record<string, unknown>
-  return typeof obj.addEventListener === 'function' && typeof obj.removeEventListener === 'function'
+  return (
+    typeof obj.addEventListener === 'function' &&
+    typeof obj.removeEventListener === 'function' &&
+    (typeof obj.send === 'function' || 'readyState' in obj)
+  )
 }
 
 function findSockets(bot: unknown): SocketLike[] {
@@ -87,7 +91,7 @@ export function attachOneBotTap(
   logger: OneBotTapLogger = {},
 ): () => void {
   const attachedSockets = new WeakSet<object>()
-  const socketCleanups: Array<() => void> = []
+  const socketCleanups = new Set<() => void>()
   let disposed = false
 
   const attachToBot = (bot: unknown) => {
@@ -136,14 +140,27 @@ export function attachOneBotTap(
         }
       }
 
-      socket.addEventListener('message', listener)
-      socketCleanups.push(() => {
+      const cleanupSocket = () => {
+        socketCleanups.delete(cleanupSocket)
         try {
           socket.removeEventListener('message', listener)
         } catch {
           // socket already closed/disposed
         }
-      })
+        try {
+          socket.removeEventListener('close', onClose)
+        } catch {
+          // socket already closed/disposed
+        }
+      }
+
+      const onClose = () => {
+        cleanupSocket()
+      }
+
+      socket.addEventListener('message', listener)
+      socket.addEventListener('close', onClose)
+      socketCleanups.add(cleanupSocket)
       logger.debug?.(`[iridium:tap] attached WebSocket tap for onebot:${b.selfId ?? 'unknown'}`)
     }
   }
@@ -183,7 +200,7 @@ export function attachOneBotTap(
     offBotAdded()
     offBotStatus()
     offSend()
-    for (const cleanup of socketCleanups.splice(0)) {
+    for (const cleanup of Array.from(socketCleanups)) {
       cleanup()
     }
   }

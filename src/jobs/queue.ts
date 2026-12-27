@@ -7,6 +7,7 @@ export interface JobStatement {
 
 export interface JobQueueDatabase {
   prepare(sql: string): JobStatement
+  readonly isClosed?: boolean
 }
 
 export interface JobQueueLogger {
@@ -16,7 +17,11 @@ export interface JobQueueLogger {
   error?(...args: unknown[]): void
 }
 
-export type JobHandler<TPayload = any> = (payload: TPayload, job: JobRecord) => Promise<void> | void
+export type JobHandler<TPayload = any> = (
+  payload: TPayload,
+  job: JobRecord,
+  signal?: AbortSignal,
+) => Promise<void> | void
 
 export interface EnqueueOptions {
   priority?: number
@@ -95,6 +100,7 @@ export class JobQueue {
   private immediateScheduled = false
   private running = false
   private stopping = false
+  private stopController = new AbortController()
 
   constructor(options: JobQueueOptions) {
     this.db = options.db
@@ -149,6 +155,7 @@ export class JobQueue {
     if (this.running) return
     this.running = true
     this.stopping = false
+    this.stopController = new AbortController()
     this.pump()
   }
 
@@ -156,6 +163,7 @@ export class JobQueue {
     this.stopping = true
     this.running = false
     this.clearTimers()
+    this.stopController.abort(new Error('JobQueue stopping'))
 
     if (this.active.size === 0) {
       this.resolveDrainWaiters()
@@ -304,6 +312,19 @@ export class JobQueue {
     }
   }
 
+  private safeDbWrite(fn: () => void): void {
+    if (this.db.isClosed) return
+    try {
+      fn()
+    } catch (err) {
+      if (this.stopping || this.db.isClosed) {
+        this.logger?.debug?.(`Ignored job DB write error during shutdown: ${formatError(err)}`)
+        return
+      }
+      this.logger?.warn?.(`Job DB write error: ${formatError(err)}`)
+    }
+  }
+
   private async executeJob(job: JobRecord): Promise<void> {
     try {
       const handler = this.handlers[job.type]
@@ -318,25 +339,39 @@ export class JobQueue {
         throw new PermanentJobError(`Invalid JSON payload for job ${job.id}: ${formatError(err)}`)
       }
 
-      await handler(payload, job)
+      await handler(payload, job, this.stopController.signal)
 
-      this.db
-        .prepare(`UPDATE jobs SET status = 'done', last_error = NULL WHERE id = ?`)
-        .run(job.id)
+      this.safeDbWrite(() => {
+        this.db
+          .prepare(`UPDATE jobs SET status = 'done', last_error = NULL WHERE id = ?`)
+          .run(job.id)
+      })
     } catch (err) {
       const errorText = formatError(err)
+      if (this.stopping && this.stopController.signal.aborted) {
+        this.safeDbWrite(() => {
+          this.db
+            .prepare(`UPDATE jobs SET status = 'pending', last_error = ? WHERE id = ?`)
+            .run(`Interrupted by shutdown: ${errorText}`, job.id)
+        })
+        return
+      }
       if (isPermanentError(err)) {
-        this.db
-          .prepare(`UPDATE jobs SET status = 'failed', last_error = ? WHERE id = ?`)
-          .run(errorText, job.id)
+        this.safeDbWrite(() => {
+          this.db
+            .prepare(`UPDATE jobs SET status = 'failed', last_error = ? WHERE id = ?`)
+            .run(errorText, job.id)
+        })
         this.logger?.warn?.(`Job #${job.id} (${job.type}) permanently failed: ${errorText}`)
         return
       }
 
       if (job.attempts >= this.maxAttempts) {
-        this.db
-          .prepare(`UPDATE jobs SET status = 'failed', last_error = ? WHERE id = ?`)
-          .run(errorText, job.id)
+        this.safeDbWrite(() => {
+          this.db
+            .prepare(`UPDATE jobs SET status = 'failed', last_error = ? WHERE id = ?`)
+            .run(errorText, job.id)
+        })
         this.logger?.error?.(
           `Job #${job.id} (${job.type}) failed after ${job.attempts} attempt(s): ${errorText}`,
         )
@@ -345,9 +380,11 @@ export class JobQueue {
 
       const backoffMs = this.baseBackoffMs * (2 ** (job.attempts - 1))
       const runAfter = this.now() + backoffMs
-      this.db
-        .prepare(`UPDATE jobs SET status = 'pending', run_after = ?, last_error = ? WHERE id = ?`)
-        .run(runAfter, errorText, job.id)
+      this.safeDbWrite(() => {
+        this.db
+          .prepare(`UPDATE jobs SET status = 'pending', run_after = ?, last_error = ? WHERE id = ?`)
+          .run(runAfter, errorText, job.id)
+      })
       this.logger?.warn?.(
         `Job #${job.id} (${job.type}) failed (attempt ${job.attempts}/${this.maxAttempts}), retrying in ${backoffMs}ms: ${errorText}`,
       )

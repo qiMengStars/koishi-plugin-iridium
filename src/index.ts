@@ -1,5 +1,7 @@
 import path from 'node:path'
 import { Context, Schema } from 'koishi'
+
+const STATUS_ONLINE = 1
 import { SqliteDatabase } from './db/sqlite'
 import { runMigrations } from './db/migrations'
 import { IridiumRepository } from './db/repository'
@@ -23,7 +25,7 @@ import {
   prepareVisionFrames,
   processImageForStorage,
 } from './media/transcode'
-import { createMediaIngestHandler, type MediaIngestPayload } from './media/ingest'
+import { createMediaIngestHandler, shouldEnqueueMediaIngest, type MediaIngestPayload } from './media/ingest'
 import { RpmLimiter } from './media/rate-limit'
 import { VisionAnalyzer, createVisionSummaryHandler } from './media/vision'
 import { AsrTranscriber, createAsrTranscribeHandler } from './media/asr'
@@ -96,6 +98,8 @@ export const Config: Schema<IridiumConfig> = Schema.object({
     maxFileMB: Schema.number().min(1).default(DEFAULT_CONFIG.media.maxFileMB).description('单个群文件下载上限（MB）'),
     fileExtWhitelist: Schema.array(Schema.string()).default(DEFAULT_CONFIG.media.fileExtWhitelist).description('群文件自动归档后缀白名单'),
     maxDownloadBytes: Schema.natural().default(DEFAULT_CONFIG.media.maxDownloadBytes).description('单文件下载字节硬上限'),
+    downloadTimeoutMs: Schema.natural().min(1000).default(DEFAULT_CONFIG.media.downloadTimeoutMs ?? 30_000).description('媒体下载超时（ms）'),
+    allowPrivateUrls: Schema.boolean().default(DEFAULT_CONFIG.media.allowPrivateUrls ?? false).description('是否允许下载内网/回环地址媒体（默认关闭防 SSRF）'),
   }).description('媒体下载与分级转码配置'),
   vision: Schema.object({
     enabled: Schema.boolean().default(DEFAULT_CONFIG.vision.enabled).description('启用 OpenAI 兼容视觉模型摘要'),
@@ -161,11 +165,22 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
   const db = new SqliteDatabase(dbPath)
   runMigrations(db)
   const repo = new IridiumRepository(db)
+  const recoveredStates = repo.recoverStaleStates()
+  if (recoveredStates.evicting || recoveredStates.visionPending || recoveredStates.asrPending) {
+    logger.info(
+      'recovered stale media states: evicting=%d vision_pending=%d asr_pending=%d',
+      recoveredStates.evicting,
+      recoveredStates.visionPending,
+      recoveredStates.asrPending,
+    )
+  }
 
   logger.info('database initialized (%s) at %s', db.driverName, dbPath)
 
   const clientsBySelfId = new Map<string, OneBotClient>()
   const backfillCooldown = new Map<string, number>()
+  const avatarEnqueueThrottle = new Map<string, number>()
+  const avatarCooldownMs = Math.max(0, config.avatarCheckIntervalHours * 3_600_000)
   const sharpSemaphore = new AsyncSemaphore(1)
   const visionLimiter = new RpmLimiter(config.vision.rpmLimit)
   const asrLimiter = new RpmLimiter(config.asr.rpmLimit)
@@ -251,6 +266,7 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
               segments: parsedSegments,
               plainText: node.plainText,
               timestamp: node.timestamp,
+              mentions: node.mentions,
               links: node.links,
               mediaPlaceholders: node.mediaPlaceholders?.map((m) => ({
                 segIndex: m.segIndex,
@@ -287,7 +303,9 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
                 selfId: rootMsg.self_id,
                 timestamp: nodes[i].timestamp,
               }
-              queue.enqueue('media_ingest', payload, { priority: 6 })
+              if (shouldEnqueueMediaIngest(payload, config.media)) {
+                queue.enqueue('media_ingest', payload, { priority: 6 })
+              }
             }
           }
         }
@@ -323,28 +341,8 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
           .all<{ guild_id: string }>()
         return rows.map((r) => r.guild_id)
       },
-      findExpiredChatMedia: (guildId, cutoffMs) => {
-        const expiredSeqs = repo.getExpiredGuildMessages(guildId, cutoffMs, 10_000).map((r) => r.seq)
-        if (expiredSeqs.length === 0) return []
-        const placeholders = expiredSeqs.map(() => '?').join(', ')
-        const rows = db
-          .prepare(
-            `SELECT DISTINCT ma.*
-             FROM media_assets ma
-             JOIN message_media mm ON mm.sha256 = ma.sha256
-             WHERE ma.category = 'chat'
-               AND ma.file_status = 'stored'
-               AND mm.msg_seq IN (${placeholders})
-               AND NOT EXISTS (
-                 SELECT 1 FROM message_media mm2
-                 JOIN messages m2 ON m2.seq = mm2.msg_seq
-                 WHERE mm2.sha256 = ma.sha256
-                   AND m2.seq NOT IN (${placeholders})
-               )`,
-          )
-          .all<MediaAssetRecord>(...expiredSeqs, ...expiredSeqs)
-        return rows.map(toEvictable)
-      },
+      findExpiredChatMedia: (guildId, cutoffMs) =>
+        repo.findExpiredChatMediaForGuild(guildId, cutoffMs).map(toEvictable),
       deleteExpiredMessages: (guildId, cutoffMs) => {
         let deletedMessages = 0
         while (true) {
@@ -366,9 +364,12 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
       markMediaEvicting: (sha256) => {
         if (sha256) repo.markMediaEvicting(sha256)
       },
+      evictMediaAssetIfStatus: (sha256, expectedStatus) =>
+        sha256 ? repo.evictMediaAssetIfStatus(sha256, expectedStatus) : false,
       markMediaEvicted: (sha256) => {
         if (sha256) repo.evictMediaAsset(sha256)
       },
+      pruneJobs: (doneCutoffMs, failedCutoffMs) => repo.pruneJobs(doneCutoffMs, failedCutoffMs),
     }
   }
 
@@ -450,7 +451,7 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
       ctx.emit('iridium/message', saved)
     }
 
-    // Enqueue atomic media_ingest jobs (high priority to beat QQ temp URL expiry)
+    // Enqueue atomic media_ingest jobs (pre-filtered by policy & downloadable URL)
     if (config.media.enabled) {
       for (let i = 0; i < parsed.mediaPlaceholders.length; i++) {
         const m = parsed.mediaPlaceholders[i]
@@ -470,7 +471,9 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
           selfId,
           timestamp,
         }
-        queue.enqueue('media_ingest', payload, { priority: 12 })
+        if (shouldEnqueueMediaIngest(payload, config.media)) {
+          queue.enqueue('media_ingest', payload, { priority: 12 })
+        }
       }
     }
 
@@ -491,18 +494,29 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
       )
     }
 
+    const nowMs = Date.now()
     if (userId) {
+      const userKey = `user:${userId}`
+      const lastUserCheck = avatarEnqueueThrottle.get(userKey)
+      if (avatarCooldownMs <= 0 || lastUserCheck === undefined || nowMs - lastUserCheck >= avatarCooldownMs) {
+        avatarEnqueueThrottle.set(userKey, nowMs)
+        queue.enqueue(
+          'avatar_check',
+          { entityType: 'user', entityId: userId, timestamp },
+          { priority: 1 },
+        )
+      }
+    }
+    const guildKey = `guild:${guildId}`
+    const lastGuildCheck = avatarEnqueueThrottle.get(guildKey)
+    if (avatarCooldownMs <= 0 || lastGuildCheck === undefined || nowMs - lastGuildCheck >= avatarCooldownMs) {
+      avatarEnqueueThrottle.set(guildKey, nowMs)
       queue.enqueue(
         'avatar_check',
-        { entityType: 'user', entityId: userId, timestamp },
+        { entityType: 'guild', entityId: guildId, timestamp },
         { priority: 1 },
       )
     }
-    queue.enqueue(
-      'avatar_check',
-      { entityType: 'guild', entityId: guildId, timestamp },
-      { priority: 1 },
-    )
   }
 
   function handleNotice(bot: unknown, notice: OneBotNoticeEvent): void {
@@ -523,9 +537,8 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
         const userId = String(ev.operator_id ?? ev.user_id ?? '')
         const action: 'add' | 'remove' =
           ev.sub_type === 'remove' || ev.is_add === false ? 'remove' : 'add'
-        const msgSeq =
-          repo.resolveRef({ guildId, msgId })?.seq ??
-          (ev.message_seq !== undefined ? Number(ev.message_seq) : null)
+        // Strictly store local messages.seq (never OneBot per-group message_seq)
+        const msgSeq = repo.resolveRef({ guildId, msgId })?.seq ?? null
 
         const likes = Array.isArray(ev.likes) ? ev.likes : []
         for (const item of likes) {
@@ -701,6 +714,7 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
         plainText: p.plainText,
         replyToMsgId: p.replyToMsgId,
         forwardIds: p.forwardIds,
+        mentions: p.mentions,
         links: p.links,
         mediaPlaceholders: p.mediaPlaceholders,
       }
@@ -730,7 +744,20 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
     },
     repo: {
       getMediaAsset: (sha256) => repo.getMediaAsset(sha256),
-      upsertMediaAsset: (asset) => repo.upsertMediaAsset(asset),
+      upsertMediaAsset: (asset) =>
+        repo.upsertMediaAsset({
+          sha256: asset.sha256,
+          category: asset.category,
+          kind: asset.kind,
+          mime: asset.mime,
+          localPath: asset.localPath,
+          fileStatus: asset.fileStatus,
+          sizeBytes: asset.sizeBytes,
+          width: asset.width,
+          height: asset.height,
+          createdAt: asset.now,
+          lastUsedAt: asset.now,
+        }),
       linkMessageMedia: (mediaRefId, sha256, clearSourceUrl) =>
         repo.linkMessageMedia(mediaRefId, sha256, clearSourceUrl),
       markMessageMediaFailed: (mediaRefId) => repo.markMessageMediaFailed(mediaRefId),
@@ -805,16 +832,14 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
     logger,
   })
 
-  // Register ctx.iridium service
-  ctx.plugin((sub) => {
-    new IridiumService(sub, {
-      db,
-      repo,
-      cleaner,
-      mediaDir,
-      ensureVisionSummary: (sha256) => visionAnalyzer.analyzeAsset(sha256),
-      ensureTranscript: (sha256) => asrTranscriber.transcribeAsset(sha256),
-    })
+  // Register ctx.iridium service properly via Cordis plugin class mounting
+  ctx.plugin(IridiumService, {
+    db,
+    repo,
+    cleaner,
+    mediaDir,
+    ensureVisionSummary: (sha256: string) => visionAnalyzer.analyzeAsset(sha256),
+    ensureTranscript: (sha256: string) => asrTranscriber.transcribeAsset(sha256),
   })
 
   async function backfillForBot(bot: unknown): Promise<void> {
@@ -844,7 +869,7 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
                 ? Number(msg.message_seq)
                 : null
             if (cursor !== null && mSeq !== null && mSeq <= cursor) continue
-            ingestOneBotMessage(selfId, msg)
+            ingestOneBotMessage(selfId, { ...msg, group_id: msg.group_id ?? gid })
             ingested++
           }
           if (ingested > 0) {
@@ -895,7 +920,7 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
   })
 
   ctx.on('bot-status-updated', (bot) => {
-    if (bot.platform === 'onebot' && bot.status === 1 /* ONLINE */) {
+    if (bot.platform === 'onebot' && bot.status === STATUS_ONLINE) {
       void backfillForBot(bot)
     }
   })

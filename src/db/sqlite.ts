@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { createRequire } from 'node:module'
+import { getDynamicRequire } from '../utils/runtime'
 
 export type SqliteDriverName = 'better-sqlite3' | 'node:sqlite'
 
@@ -30,17 +30,6 @@ interface RawDatabase {
 }
 
 type DatabaseConstructor = new (dbPath: string) => RawDatabase
-
-function getDynamicRequire(): NodeRequire {
-  if (typeof require === 'function') {
-    return require
-  }
-  const metaUrl = import.meta.url
-  if (metaUrl) {
-    return createRequire(metaUrl)
-  }
-  return createRequire(path.join(process.cwd(), 'package.json'))
-}
 
 function normalizeParam(value: unknown): unknown {
   if (value === undefined) return null
@@ -108,9 +97,15 @@ export class SqliteDatabase {
   public readonly driverName: SqliteDriverName
   public readonly dbPath: string
   private readonly raw: RawDatabase
+  private readonly stmtCache = new Map<string, RawStatement>()
+  private readonly maxStmtCache = 200
   private txDepth = 0
   private savepointSeq = 0
   private closed = false
+
+  get isClosed(): boolean {
+    return this.closed
+  }
 
   constructor(dbPath: string) {
     this.dbPath = dbPath
@@ -138,7 +133,17 @@ export class SqliteDatabase {
   }
 
   prepare(sql: string): SqliteStatement {
-    const stmt = this.raw.prepare(sql)
+    let stmt = this.stmtCache.get(sql)
+    if (!stmt) {
+      stmt = this.raw.prepare(sql)
+      if (this.stmtCache.size >= this.maxStmtCache) {
+        const oldestKey = this.stmtCache.keys().next().value
+        if (oldestKey !== undefined) {
+          this.stmtCache.delete(oldestKey)
+        }
+      }
+      this.stmtCache.set(sql, stmt)
+    }
     return {
       run: (...params: unknown[]): SqliteRunResult => {
         const res = stmt.run(...normalizeParams(params))
@@ -247,6 +252,7 @@ export class SqliteDatabase {
   close(): void {
     if (this.closed) return
     this.closed = true
+    this.stmtCache.clear()
     this.raw.close()
   }
 }

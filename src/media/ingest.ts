@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import path from 'node:path'
 import { PermanentJobError, type JobHandler, type JobQueueLogger } from '../jobs/queue'
 import { atomicWriteFile, getShardedMediaPath } from '../jobs/workers'
+import { combineAbortSignals } from '../utils/runtime'
 import type {
   AsrConfig,
   MediaAssetRecord,
@@ -112,6 +113,41 @@ function isHttpUrl(value: string | null | undefined): value is string {
   return /^https?:\/\//i.test(value.trim())
 }
 
+export function isPrivateOrLoopbackUrl(urlStr: string): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(urlStr)
+  } catch {
+    return true
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (!host) return true
+  if (host === 'localhost' || host.endsWith('.localhost')) return true
+  if (host === '::1' || host === '0.0.0.0') return true
+  if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) return true
+
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (ipv4) {
+    const a = Number(ipv4[1])
+    const b = Number(ipv4[2])
+    if (a === 0 || a === 10 || a === 127) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+  }
+  return false
+}
+
+export function shouldEnqueueMediaIngest(
+  payload: Pick<MediaIngestPayload, 'kind' | 'sourceUrl' | 'fileName' | 'sizeBytes'>,
+  media: MediaConfig,
+): boolean {
+  if (checkPolicyAndLimit(payload as MediaIngestPayload, media) === null) return false
+  if (isHttpUrl(payload.sourceUrl)) return true
+  if (payload.kind === 'audio' && payload.fileName) return true
+  return false
+}
+
 function normalizeTimestampMs(raw: number | undefined, fallback: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return fallback
   return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)
@@ -163,6 +199,7 @@ async function readResponseWithLimit(
   response: Response,
   maxBytes: number,
   onOversize: () => void,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
   const contentLengthHeader = response.headers.get('content-length')
   if (contentLengthHeader) {
@@ -182,6 +219,10 @@ async function readResponseWithLimit(
     let total = 0
 
     while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => undefined)
+        throw signal.reason ?? new Error('Media download aborted')
+      }
       const { done, value } = await reader.read()
       if (done) break
       if (!value || value.byteLength === 0) continue
@@ -235,7 +276,7 @@ export function createMediaIngestHandler(deps: MediaIngestDeps): JobHandler<Medi
     }
   }
 
-  return async (payload) => {
+  return async (payload, _job, externalSignal) => {
     const maxBytes = checkPolicyAndLimit(payload, deps.config.media)
     if (maxBytes === null) {
       return
@@ -260,22 +301,42 @@ export function createMediaIngestHandler(deps: MediaIngestDeps): JobHandler<Medi
       throw new PermanentJobError('No downloadable URL for media', 404)
     }
 
-    // Download with size cap
-    const response = await fetchFn(targetUrl)
-    if (!response.ok) {
-      if (response.status === 403 || response.status === 404 || response.status === 410) {
-        deps.repo.markMessageMediaFailed(payload.mediaRefId)
-        throw new PermanentJobError(
-          `Media download failed with HTTP ${response.status}`,
-          response.status,
-        )
-      }
-      throw new Error(`Media download failed with HTTP ${response.status}`)
+    if (!deps.config.media.allowPrivateUrls && isPrivateOrLoopbackUrl(targetUrl)) {
+      deps.repo.markMessageMediaFailed(payload.mediaRefId)
+      throw new PermanentJobError(`Blocked private/loopback media URL: ${targetUrl}`, 403)
     }
 
-    const rawData = await readResponseWithLimit(response, maxBytes, () => {
-      deps.repo.markMessageMediaFailed(payload.mediaRefId)
-    })
+    // Download with timeout, abort signal & size cap
+    const { signal, cleanup } = combineAbortSignals(
+      externalSignal,
+      deps.config.media.downloadTimeoutMs ?? 30_000,
+    )
+    let rawData: Buffer
+    let contentType: string | null
+    try {
+      const response = await fetchFn(targetUrl, { signal })
+      if (!response.ok) {
+        if (response.status === 403 || response.status === 404 || response.status === 410) {
+          deps.repo.markMessageMediaFailed(payload.mediaRefId)
+          throw new PermanentJobError(
+            `Media download failed with HTTP ${response.status}`,
+            response.status,
+          )
+        }
+        throw new Error(`Media download failed with HTTP ${response.status}`)
+      }
+      contentType = response.headers.get('content-type')
+      rawData = await readResponseWithLimit(
+        response,
+        maxBytes,
+        () => {
+          deps.repo.markMessageMediaFailed(payload.mediaRefId)
+        },
+        signal,
+      )
+    } finally {
+      cleanup()
+    }
 
     // Strict SHA-256 of raw downloaded bytes
     const sha256 = crypto.createHash('sha256').update(rawData).digest('hex')
@@ -303,7 +364,6 @@ export function createMediaIngestHandler(deps: MediaIngestDeps): JobHandler<Medi
     }
 
     // New or previously evicted asset
-    const contentType = response.headers.get('content-type')
     let buffer: Buffer
     let ext: string
     let mime: string
@@ -329,15 +389,16 @@ export function createMediaIngestHandler(deps: MediaIngestDeps): JobHandler<Medi
       mime = detected.mime
     }
 
-    const localPath = getShardedMediaPath(deps.config.mediaDir, sha256, ext)
-    await atomicWriteFile(localPath, buffer)
+    const fullPath = getShardedMediaPath(deps.config.mediaDir, sha256, ext)
+    const relativePath = path.relative(deps.config.mediaDir, fullPath).replace(/\\/g, '/')
+    await atomicWriteFile(fullPath, buffer)
 
     deps.repo.upsertMediaAsset({
       sha256,
       category: 'chat',
       kind: payload.kind,
       mime,
-      localPath,
+      localPath: relativePath,
       fileStatus: 'stored',
       sizeBytes: buffer.length,
       width,

@@ -174,7 +174,7 @@ describe('RetentionCleaner', () => {
     expect(await exists(orphanAllFile)).toBe(false)
     expect(await exists(avatarFile)).toBe(true)
     expect(dbOps.incrementalVacuum).toHaveBeenCalledWith(200)
-    expect(dbOps.checkpoint).toHaveBeenCalledWith('PASSIVE')
+    expect(dbOps.checkpoint).toHaveBeenCalledWith('TRUNCATE')
   })
 
   it('evicts oldest chat media under maxSizeMB, exempts avatars, never deletes text', async () => {

@@ -1,5 +1,5 @@
-import { createRequire } from 'node:module'
 import type { MediaConfig } from '../types'
+import { getDynamicRequire } from '../utils/runtime'
 
 export class AsyncSemaphore {
   private available: number
@@ -90,10 +90,7 @@ export function loadSharp(): SharpLike | null {
   }
 
   try {
-    const req =
-      typeof require === 'function'
-        ? require
-        : createRequire(import.meta.url)
+    const req = getDynamicRequire()
     const mod = req('sharp') as { default?: SharpLike } | SharpLike
     const candidate = (typeof mod === 'function' ? mod : mod?.default) as SharpLike | undefined
     if (typeof candidate !== 'function') {
@@ -219,10 +216,17 @@ export function detectMediaFormat(
   if (data.length >= 5 && data.subarray(0, 5).toString('ascii') === AMR_MAGIC) {
     return { ext: 'amr', mime: 'audio/amr', isSilk: false, isAnimatedCandidate: false }
   }
-  // MP3: ID3 tag or MPEG frame sync
+  // MP3: ID3 tag or valid MPEG audio frame header (reject UTF-16LE BOM 0xFF 0xFE)
   if (
     (data.length >= 3 && data.subarray(0, 3).toString('ascii') === 'ID3') ||
-    (data.length >= 2 && data[0] === 0xff && (data[1] & 0xe0) === 0xe0)
+    (data.length >= 4 &&
+      data[0] === 0xff &&
+      data[1] !== 0xfe &&
+      (data[1] & 0xe0) === 0xe0 &&
+      (data[1] & 0x18) !== 0x08 &&
+      (data[1] & 0x06) !== 0x00 &&
+      (data[2] & 0xf0) !== 0xf0 &&
+      (data[2] & 0x0c) !== 0x0c)
   ) {
     return { ext: 'mp3', mime: 'audio/mpeg', isSilk: false, isAnimatedCandidate: false }
   }

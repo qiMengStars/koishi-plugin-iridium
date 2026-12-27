@@ -97,6 +97,7 @@ export interface ForwardNodeInsertInput {
   segments: StoredSegment[]
   plainText: string
   timestamp: number
+  mentions?: string[]
   links?: LinkInput[]
   mediaPlaceholders?: MediaPlaceholderInput[]
 }
@@ -482,11 +483,42 @@ export class IridiumRepository {
 
   insertForwardNodes(rootMsgSeq: number, nodes: ForwardNodeInsertInput[]): InsertForwardNodesResult {
     return this.db.transaction(() => {
+      const rootRow = this.db
+        .prepare('SELECT guild_id FROM messages WHERE seq = ?')
+        .get<{ guild_id: string }>(rootMsgSeq)
+      const rootGuildId = rootRow?.guild_id ?? ''
+
+      // Idempotent retry: clear previous forward tree & its media placeholders before reinserting
+      this.db
+        .prepare(
+          `DELETE FROM message_media
+           WHERE forward_node_id IN (
+             SELECT id FROM forward_nodes WHERE root_msg_seq = ?
+           )`,
+        )
+        .run(rootMsgSeq)
+      this.db
+        .prepare('DELETE FROM forward_nodes WHERE root_msg_seq = ?')
+        .run(rootMsgSeq)
+
       const nodeIds: number[] = []
       const mediaPlaceholderIds: number[] = []
       const forwardTexts: string[] = []
       const linkTexts: string[] = []
       const fileNames: string[] = []
+
+      const existingUrls = new Set<string>(
+        this.db
+          .prepare('SELECT url FROM message_links WHERE msg_seq = ?')
+          .all<{ url: string }>(rootMsgSeq)
+          .map((r) => r.url),
+      )
+      const existingMentions = new Set<string>(
+        this.db
+          .prepare('SELECT target_user_id FROM message_mentions WHERE msg_seq = ?')
+          .all<{ target_user_id: string }>(rootMsgSeq)
+          .map((r) => r.target_user_id),
+      )
 
       const insertNode = this.db.prepare(
         `INSERT INTO forward_nodes (
@@ -502,6 +534,16 @@ export class IridiumRepository {
         ) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
 
+      const insertLink = this.db.prepare(
+        `INSERT INTO message_links (msg_seq, guild_id, url, domain, title, desc, kind)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+
+      const insertMention = this.db.prepare(
+        `INSERT INTO message_mentions (msg_seq, guild_id, target_user_id)
+         VALUES (?, ?, ?)`,
+      )
+
       const updateNodeSegments = this.db.prepare(
         'UPDATE forward_nodes SET segments_json = ? WHERE id = ?',
       )
@@ -512,7 +554,7 @@ export class IridiumRepository {
           parentNodeId = nodeIds[node.parentIndex] ?? null
         }
 
-        const segmentsCopy = node.segments.map((seg) => seg)
+        const segmentsCopy = node.segments.map((seg) => ({ ...seg }))
         const nodeRes = insertNode.run(
           rootMsgSeq,
           parentNodeId,
@@ -551,6 +593,32 @@ export class IridiumRepository {
           updateNodeSegments.run(JSON.stringify(segmentsCopy), nodeId)
         }
 
+        if (rootGuildId && node.links && node.links.length > 0) {
+          for (const link of node.links) {
+            if (!existingUrls.has(link.url)) {
+              existingUrls.add(link.url)
+              insertLink.run(
+                rootMsgSeq,
+                rootGuildId,
+                link.url,
+                link.domain,
+                link.title ?? null,
+                link.desc ?? null,
+                link.kind,
+              )
+            }
+          }
+        }
+
+        if (rootGuildId && node.mentions && node.mentions.length > 0) {
+          for (const targetId of node.mentions) {
+            if (!existingMentions.has(targetId)) {
+              existingMentions.add(targetId)
+              insertMention.run(rootMsgSeq, rootGuildId, targetId)
+            }
+          }
+        }
+
         if (node.plainText.trim()) forwardTexts.push(node.plainText)
         const nodeLinksText = buildLinksText(node.links)
         if (nodeLinksText) linkTexts.push(nodeLinksText)
@@ -558,38 +626,36 @@ export class IridiumRepository {
         if (nodeFilesText) fileNames.push(nodeFilesText)
       }
 
-      if (forwardTexts.length > 0 || linkTexts.length > 0 || fileNames.length > 0) {
-        const existingFts = this.db
+      const existingFts = this.db
+        .prepare(
+          'SELECT plain_text, forward_text, links_text, file_names FROM search_fts WHERE rowid = ?',
+        )
+        .get<{
+          plain_text: string
+          forward_text: string
+          links_text: string
+          file_names: string
+        }>(rootMsgSeq)
+
+      const nextForward = forwardTexts.join('\n')
+      const nextLinks = appendText(existingFts?.links_text ?? '', linkTexts.join('\n'))
+      const nextFiles = appendText(existingFts?.file_names ?? '', fileNames.join('\n'))
+
+      if (existingFts) {
+        this.db
           .prepare(
-            'SELECT plain_text, forward_text, links_text, file_names FROM search_fts WHERE rowid = ?',
+            `UPDATE search_fts
+             SET forward_text = ?, links_text = ?, file_names = ?
+             WHERE rowid = ?`,
           )
-          .get<{
-            plain_text: string
-            forward_text: string
-            links_text: string
-            file_names: string
-          }>(rootMsgSeq)
-
-        const nextForward = appendText(existingFts?.forward_text ?? '', forwardTexts.join('\n'))
-        const nextLinks = appendText(existingFts?.links_text ?? '', linkTexts.join('\n'))
-        const nextFiles = appendText(existingFts?.file_names ?? '', fileNames.join('\n'))
-
-        if (existingFts) {
-          this.db
-            .prepare(
-              `UPDATE search_fts
-               SET forward_text = ?, links_text = ?, file_names = ?
-               WHERE rowid = ?`,
-            )
-            .run(nextForward, nextLinks, nextFiles, rootMsgSeq)
-        } else {
-          this.db
-            .prepare(
-              `INSERT INTO search_fts (rowid, plain_text, forward_text, links_text, file_names)
-               VALUES (?, '', ?, ?, ?)`,
-            )
-            .run(rootMsgSeq, nextForward, nextLinks, nextFiles)
-        }
+          .run(nextForward, nextLinks, nextFiles, rootMsgSeq)
+      } else if (nextForward || nextLinks || nextFiles) {
+        this.db
+          .prepare(
+            `INSERT INTO search_fts (rowid, plain_text, forward_text, links_text, file_names)
+             VALUES (?, '', ?, ?, ?)`,
+          )
+          .run(rootMsgSeq, nextForward, nextLinks, nextFiles)
       }
 
       return { nodeIds, mediaPlaceholderIds }
@@ -598,8 +664,13 @@ export class IridiumRepository {
 
   updateReplySnapshot(seq: number, snapshot: ReplySnapshot): void {
     this.db
-      .prepare('UPDATE messages SET reply_snapshot_json = ? WHERE seq = ?')
-      .run(JSON.stringify(snapshot), seq)
+      .prepare(
+        `UPDATE messages
+         SET reply_snapshot_json = ?,
+             reply_to_user_id = COALESCE(reply_to_user_id, ?)
+         WHERE seq = ?`,
+      )
+      .run(JSON.stringify(snapshot), snapshot.userId || null, seq)
   }
 
   insertGroupEvent(input: GroupEventInput): GroupEventRecord {
@@ -850,6 +921,38 @@ export class IridiumRepository {
         return
       }
 
+      if (prev && prev.last_seen > timestamp) {
+        const oldLastSeen = prev.last_seen
+        if (timestamp > prev.first_seen) {
+          this.db
+            .prepare('UPDATE avatar_history SET last_seen = ? WHERE id = ?')
+            .run(timestamp - 1, prev.id)
+          this.db
+            .prepare(
+              `INSERT INTO avatar_history (entity_type, entity_id, sha256, first_seen, last_seen)
+               VALUES (?, ?, ?, ?, ?)`,
+            )
+            .run(entityType, entityId, sha256, timestamp, timestamp)
+          this.db
+            .prepare(
+              `INSERT INTO avatar_history (entity_type, entity_id, sha256, first_seen, last_seen)
+               VALUES (?, ?, ?, ?, ?)`,
+            )
+            .run(entityType, entityId, prev.sha256, timestamp + 1, oldLastSeen)
+        } else {
+          this.db
+            .prepare('UPDATE avatar_history SET first_seen = ? WHERE id = ?')
+            .run(timestamp + 1, prev.id)
+          this.db
+            .prepare(
+              `INSERT INTO avatar_history (entity_type, entity_id, sha256, first_seen, last_seen)
+               VALUES (?, ?, ?, ?, ?)`,
+            )
+            .run(entityType, entityId, sha256, timestamp, timestamp)
+        }
+        return
+      }
+
       this.db
         .prepare(
           `INSERT INTO avatar_history (entity_type, entity_id, sha256, first_seen, last_seen)
@@ -998,7 +1101,7 @@ export class IridiumRepository {
 
     if (filter.keyword !== undefined) {
       const kw = filter.keyword.trim()
-      if (kw.length >= 3) {
+      if ([...kw].length >= 3) {
         const ftsQuery = escapeFtsPhrase(kw)
         where.push(
           `m.seq IN (
@@ -1399,7 +1502,7 @@ export class IridiumRepository {
       }
     }
 
-    // Media items joined with media_assets
+    // Media items joined with media_assets (including media inside merged forwards)
     const mediaBySeq = new Map<number, HydratedMediaItem[]>()
     if (expand?.media) {
       const mediaRows = this.db
@@ -1408,6 +1511,7 @@ export class IridiumRepository {
              mm.id, mm.msg_seq, mm.forward_node_id, mm.sha256, mm.idx,
              mm.link_status, mm.source_url, mm.file_name, mm.size_bytes,
              mm.sub_type, mm.summary_hint,
+             COALESCE(mm.msg_seq, fn.root_msg_seq) AS owner_msg_seq,
              ma.sha256 AS asset_sha256,
              ma.category AS asset_category,
              ma.kind AS asset_kind,
@@ -1427,14 +1531,17 @@ export class IridiumRepository {
              ma.created_at AS asset_created_at,
              ma.last_used_at AS asset_last_used_at
            FROM message_media mm
+           LEFT JOIN forward_nodes fn ON fn.id = mm.forward_node_id
            LEFT JOIN media_assets ma ON ma.sha256 = mm.sha256
            WHERE mm.msg_seq IN (${seqPlaceholders})
-           ORDER BY mm.msg_seq ASC, mm.idx ASC, mm.id ASC`,
+              OR fn.root_msg_seq IN (${seqPlaceholders})
+           ORDER BY owner_msg_seq ASC, (mm.forward_node_id IS NOT NULL) ASC, mm.idx ASC, mm.id ASC`,
         )
-        .all<JoinedMediaRow>(...seqs)
+        .all<JoinedMediaRow & { owner_msg_seq: number }>(...seqs, ...seqs)
 
       for (const mr of mediaRows) {
-        if (mr.msg_seq === null) continue
+        const ownerSeq = mr.owner_msg_seq
+        if (ownerSeq === null || ownerSeq === undefined) continue
         const asset: MediaAssetRecord | null = mr.asset_sha256
           ? {
               sha256: mr.asset_sha256,
@@ -1473,10 +1580,10 @@ export class IridiumRepository {
           asset,
         }
 
-        let list = mediaBySeq.get(mr.msg_seq)
+        let list = mediaBySeq.get(ownerSeq)
         if (!list) {
           list = []
-          mediaBySeq.set(mr.msg_seq, list)
+          mediaBySeq.set(ownerSeq, list)
         }
         list.push(item)
       }
@@ -1649,15 +1756,93 @@ export class IridiumRepository {
     })()
   }
 
-  getExpiredChatMedia(cutoffTs: number, limit = 200): MediaAssetRecord[] {
+  findExpiredChatMediaForGuild(guildId: string, cutoffTs: number): MediaAssetRecord[] {
     return this.db
       .prepare(
-        `SELECT * FROM media_assets
-         WHERE category = 'chat' AND file_status = 'stored' AND last_used_at < ?
-         ORDER BY last_used_at ASC, created_at ASC
-         LIMIT ?`,
+        `SELECT ma.*
+         FROM media_assets ma
+         WHERE ma.category = 'chat'
+           AND ma.file_status = 'stored'
+           AND (
+             EXISTS (
+               SELECT 1 FROM message_media mm
+               JOIN messages m ON m.seq = mm.msg_seq
+               WHERE mm.sha256 = ma.sha256
+                 AND m.guild_id = ?
+                 AND m.timestamp < ?
+             )
+             OR EXISTS (
+               SELECT 1 FROM message_media mm
+               JOIN forward_nodes fn ON fn.id = mm.forward_node_id
+               JOIN messages m ON m.seq = fn.root_msg_seq
+               WHERE mm.sha256 = ma.sha256
+                 AND m.guild_id = ?
+                 AND m.timestamp < ?
+             )
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM message_media mm2
+             JOIN messages m2 ON m2.seq = mm2.msg_seq
+             WHERE mm2.sha256 = ma.sha256
+               AND NOT (m2.guild_id = ? AND m2.timestamp < ?)
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM message_media mm3
+             JOIN forward_nodes fn3 ON fn3.id = mm3.forward_node_id
+             JOIN messages m3 ON m3.seq = fn3.root_msg_seq
+             WHERE mm3.sha256 = ma.sha256
+               AND NOT (m3.guild_id = ? AND m3.timestamp < ?)
+           )
+         ORDER BY ma.last_used_at ASC, ma.created_at ASC`,
       )
-      .all<MediaAssetRecord>(cutoffTs, Math.max(1, Math.trunc(limit)))
+      .all<MediaAssetRecord>(
+        guildId,
+        cutoffTs,
+        guildId,
+        cutoffTs,
+        guildId,
+        cutoffTs,
+        guildId,
+        cutoffTs,
+      )
+  }
+
+  recoverStaleStates(): { evicting: number; visionPending: number; asrPending: number } {
+    return this.db.transaction(() => {
+      const evicting = this.db
+        .prepare(`UPDATE media_assets SET file_status = 'stored' WHERE file_status = 'evicting'`)
+        .run().changes
+      const visionPending = this.db
+        .prepare(`UPDATE media_assets SET vision_status = 'none' WHERE vision_status = 'pending'`)
+        .run().changes
+      const asrPending = this.db
+        .prepare(`UPDATE media_assets SET asr_status = 'none' WHERE asr_status = 'pending'`)
+        .run().changes
+      return { evicting, visionPending, asrPending }
+    })()
+  }
+
+  evictMediaAssetIfStatus(sha256: string, expectedStatus: 'stored' | 'evicting'): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE media_assets
+         SET file_status = 'evicted', local_path = NULL
+         WHERE sha256 = ? AND file_status = ?`,
+      )
+      .run(sha256, expectedStatus)
+    return res.changes > 0
+  }
+
+  pruneJobs(doneCutoffMs: number, failedCutoffMs: number): number {
+    return this.db.transaction(() => {
+      const done = this.db
+        .prepare(`DELETE FROM jobs WHERE status = 'done' AND run_after < ?`)
+        .run(doneCutoffMs).changes
+      const failed = this.db
+        .prepare(`DELETE FROM jobs WHERE status = 'failed' AND run_after < ?`)
+        .run(failedCutoffMs).changes
+      return done + failed
+    })()
   }
 
   getChatMediaForQuota(limit = 200): MediaAssetRecord[] {
@@ -1777,6 +1962,50 @@ export class IridiumRepository {
       return
     }
 
+    if (prev && prev.last_seen > timestamp) {
+      const oldLastSeen = prev.last_seen
+      if (timestamp > prev.first_seen) {
+        this.db
+          .prepare('UPDATE member_identities SET last_seen = ? WHERE id = ?')
+          .run(timestamp - 1, prev.id)
+        this.db
+          .prepare(
+            `INSERT INTO member_identities (
+              guild_id, user_id, nickname, card, role, title, first_seen, last_seen
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(identity.guildId, identity.userId, nickname, card, role, title, timestamp, timestamp)
+        this.db
+          .prepare(
+            `INSERT INTO member_identities (
+              guild_id, user_id, nickname, card, role, title, first_seen, last_seen
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            identity.guildId,
+            identity.userId,
+            prev.nickname,
+            prev.card,
+            prev.role,
+            prev.title,
+            timestamp + 1,
+            oldLastSeen,
+          )
+      } else {
+        this.db
+          .prepare('UPDATE member_identities SET first_seen = ? WHERE id = ?')
+          .run(timestamp + 1, prev.id)
+        this.db
+          .prepare(
+            `INSERT INTO member_identities (
+              guild_id, user_id, nickname, card, role, title, first_seen, last_seen
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(identity.guildId, identity.userId, nickname, card, role, title, timestamp, timestamp)
+      }
+      return
+    }
+
     this.db
       .prepare(
         `INSERT INTO member_identities (
@@ -1802,6 +2031,38 @@ export class IridiumRepository {
         this.db
           .prepare('UPDATE guild_names SET last_seen = ? WHERE id = ?')
           .run(timestamp, prev.id)
+      }
+      return
+    }
+
+    if (prev && prev.last_seen > timestamp) {
+      const oldLastSeen = prev.last_seen
+      if (timestamp > prev.first_seen) {
+        this.db
+          .prepare('UPDATE guild_names SET last_seen = ? WHERE id = ?')
+          .run(timestamp - 1, prev.id)
+        this.db
+          .prepare(
+            `INSERT INTO guild_names (guild_id, name, first_seen, last_seen)
+             VALUES (?, ?, ?, ?)`,
+          )
+          .run(guildId, name, timestamp, timestamp)
+        this.db
+          .prepare(
+            `INSERT INTO guild_names (guild_id, name, first_seen, last_seen)
+             VALUES (?, ?, ?, ?)`,
+          )
+          .run(guildId, prev.name, timestamp + 1, oldLastSeen)
+      } else {
+        this.db
+          .prepare('UPDATE guild_names SET first_seen = ? WHERE id = ?')
+          .run(timestamp + 1, prev.id)
+        this.db
+          .prepare(
+            `INSERT INTO guild_names (guild_id, name, first_seen, last_seen)
+             VALUES (?, ?, ?, ?)`,
+          )
+          .run(guildId, name, timestamp, timestamp)
       }
       return
     }

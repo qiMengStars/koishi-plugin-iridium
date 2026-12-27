@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import path from 'node:path'
-import { PermanentJobError, type JobHandler, type JobQueueLogger } from '../jobs/queue'
+import { isPermanentError, PermanentJobError, type JobHandler, type JobQueueLogger } from '../jobs/queue'
+import { combineAbortSignals, getDynamicRequire, raceWithSignal } from '../utils/runtime'
 import type { AnalysisStatus, AsrConfig, MediaAssetRecord } from '../types'
 import type { RpmLimiter } from './rate-limit'
 
@@ -34,17 +34,6 @@ export interface AsrTranscriberOptions {
   logger?: JobQueueLogger
 }
 
-function getDynamicRequire(): NodeRequire {
-  if (typeof require === 'function') {
-    return require
-  }
-  const metaUrl = import.meta.url
-  if (metaUrl) {
-    return createRequire(metaUrl)
-  }
-  return createRequire(path.join(process.cwd(), 'package.json'))
-}
-
 function loadSilkDecoder(): SilkDecoderFn {
   let mod: unknown
   try {
@@ -59,49 +48,6 @@ function loadSilkDecoder(): SilkDecoderFn {
     throw new PermanentJobError('silk-wasm is required to decode QQ SILK audio')
   }
   return decode as SilkDecoderFn
-}
-
-function combineAbortSignals(
-  external?: AbortSignal,
-  timeoutMs?: number,
-): { signal?: AbortSignal; cleanup: () => void } {
-  const signals: AbortSignal[] = []
-  if (external) signals.push(external)
-  if (timeoutMs !== undefined && timeoutMs > 0 && typeof AbortSignal.timeout === 'function') {
-    signals.push(AbortSignal.timeout(timeoutMs))
-  }
-
-  if (signals.length === 0) {
-    return { signal: undefined, cleanup: () => {} }
-  }
-  if (signals.length === 1) {
-    return { signal: signals[0], cleanup: () => {} }
-  }
-  if (typeof AbortSignal.any === 'function') {
-    return { signal: AbortSignal.any(signals), cleanup: () => {} }
-  }
-
-  const controller = new AbortController()
-  const cleanups: Array<() => void> = []
-  for (const sig of signals) {
-    if (sig.aborted) {
-      controller.abort(sig.reason)
-      return { signal: controller.signal, cleanup: () => {} }
-    }
-    const onAbort = () => {
-      if (!controller.signal.aborted) {
-        controller.abort(sig.reason)
-      }
-    }
-    sig.addEventListener('abort', onAbort, { once: true })
-    cleanups.push(() => sig.removeEventListener('abort', onAbort))
-  }
-  return {
-    signal: controller.signal,
-    cleanup: () => {
-      for (const fn of cleanups) fn()
-    },
-  }
 }
 
 export function isSilkBuffer(data: Buffer): boolean {
@@ -219,16 +165,20 @@ export class AsrTranscriber {
     sha256: string,
     opts?: { signal?: AbortSignal; force?: boolean },
   ): Promise<string | null> {
+    if (!this.config.enabled) {
+      return Promise.resolve(null)
+    }
+
     const existing = this.inFlight.get(sha256)
     if (existing) {
-      return existing
+      return raceWithSignal(existing, opts?.signal)
     }
 
     const promise = this.runTranscribe(sha256, opts).finally(() => {
       this.inFlight.delete(sha256)
     })
     this.inFlight.set(sha256, promise)
-    return promise
+    return raceWithSignal(promise, opts?.signal)
   }
 
   private async runTranscribe(
@@ -238,7 +188,7 @@ export class AsrTranscriber {
     const asset = this.repo.getMediaAsset(sha256)
     if (!asset) return null
 
-    if (!opts?.force && asset.asr_status === 'done' && asset.transcript_text) {
+    if (!opts?.force && asset.asr_status === 'done' && asset.transcript_text !== null) {
       return asset.transcript_text
     }
 
@@ -270,7 +220,8 @@ export class AsrTranscriber {
 
     this.repo.updateMediaAnalysis(sha256, { asrStatus: 'pending' })
 
-    const { signal, cleanup } = combineAbortSignals(opts?.signal, this.config.timeoutMs)
+    const { signal, cleanup } = combineAbortSignals(undefined, this.config.timeoutMs)
+    let statusFinalized = false
     try {
       if (this.limiter) {
         await this.limiter.acquire(signal)
@@ -304,6 +255,7 @@ export class AsrTranscriber {
         const errSnippet = (await res.text().catch(() => '')).slice(0, 300)
         const message = `ASR API HTTP ${res.status}: ${errSnippet || res.statusText}`
         if (PERMANENT_HTTP_STATUSES.has(res.status)) {
+          statusFinalized = true
           this.repo.updateMediaAnalysis(sha256, { asrStatus: 'failed' })
           throw new PermanentJobError(message, res.status)
         }
@@ -320,11 +272,23 @@ export class AsrTranscriber {
       }
 
       const transcriptText = rawText.trim()
+      statusFinalized = true
       this.repo.updateMediaAnalysis(sha256, {
         transcriptText,
         asrStatus: 'done',
       })
       return transcriptText
+    } catch (err) {
+      if (!statusFinalized) {
+        try {
+          this.repo.updateMediaAnalysis(sha256, {
+            asrStatus: isPermanentError(err) ? 'failed' : 'none',
+          })
+        } catch {
+          // ignore DB error during shutdown
+        }
+      }
+      throw err
     } finally {
       cleanup()
     }
@@ -334,10 +298,10 @@ export class AsrTranscriber {
 export function createAsrTranscribeHandler(
   transcriber: AsrTranscriber,
 ): JobHandler<{ sha256: string }> {
-  return async (payload) => {
+  return async (payload, _job, signal) => {
     if (!payload?.sha256) {
       throw new PermanentJobError('asr_transcribe job missing sha256')
     }
-    await transcriber.transcribeAsset(payload.sha256)
+    await transcriber.transcribeAsset(payload.sha256, { signal })
   }
 }

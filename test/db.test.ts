@@ -659,7 +659,7 @@ describe('IridiumRepository', () => {
       })
 
       expect(repo.countTotalChatMedia()).toEqual({ count: 1, totalBytes: 1000 })
-      expect(repo.getExpiredChatMedia(500).map((a) => a.sha256)).toEqual(['chat-old'])
+      expect(repo.findExpiredChatMediaForGuild('g1', 5000).map((a) => a.sha256)).toEqual(['chat-old'])
       expect(repo.getChatMediaForQuota(10).map((a) => a.sha256)).toEqual(['chat-old'])
 
       // Delete expired message m4 -> chat-old becomes orphan while avatar-old stays untouched
@@ -671,6 +671,26 @@ describe('IridiumRepository', () => {
       expect(orphanPaths).toEqual(['ch/at/chat-old.webp'])
       expect(repo.getMediaAsset('chat-old')).toBeNull()
       expect(repo.getMediaAsset('avatar-old')).not.toBeNull()
+
+      // Verify recoverStaleStates & evictMediaAssetIfStatus
+      repo.upsertMediaAsset({
+        sha256: 'chat-cas',
+        category: 'chat',
+        kind: 'image',
+        localPath: 'ch/ca/chat-cas.webp',
+        fileStatus: 'stored',
+        sizeBytes: 100,
+        createdAt: 100,
+        lastUsedAt: 100,
+      })
+      repo.markMediaEvicting('chat-cas')
+      expect(repo.getMediaAsset('chat-cas')?.file_status).toBe('evicting')
+      expect(repo.recoverStaleStates().evicting).toBe(1)
+      expect(repo.getMediaAsset('chat-cas')?.file_status).toBe('stored')
+      repo.markMediaEvicting('chat-cas')
+      expect(repo.evictMediaAssetIfStatus('chat-cas', 'stored')).toBe(false)
+      expect(repo.evictMediaAssetIfStatus('chat-cas', 'evicting')).toBe(true)
+      expect(repo.getMediaAsset('chat-cas')?.file_status).toBe('evicted')
 
       // Evict test
       repo.upsertMediaAsset({

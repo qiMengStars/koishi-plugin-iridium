@@ -364,7 +364,7 @@ describe('VisionAnalyzer', () => {
     }
     expect(caught).toBeInstanceOf(Error)
     expect(caught).not.toBeInstanceOf(PermanentJobError)
-    expect(asset429.vision_status).toBe('pending')
+    expect(asset429.vision_status).toBe('none')
   })
 })
 
@@ -614,6 +614,6 @@ describe('AsrTranscriber', () => {
     }
     expect(caught).toBeInstanceOf(Error)
     expect(caught).not.toBeInstanceOf(PermanentJobError)
-    expect(asset500.asr_status).toBe('pending')
+    expect(asset500.asr_status).toBe('none')
   })
 })
