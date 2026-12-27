@@ -712,4 +712,249 @@ describe('IridiumRepository', () => {
       db.close()
     }
   })
+
+  it('supports Phase 0 read-only APIs: getGuildActivityStats, queryLinks, searchMessageStats, findHotWindows, listGuilds, resolveGuildByName', () => {
+    const { db, repo } = createMemoryDb()
+    try {
+      // Timestamps in UTC+8:
+      // 2026-12-01 09:30+08 = 2026-12-01T01:30:00Z
+      // 2026-12-01 21:15+08 = 2026-12-01T13:15:00Z
+      // 2026-11-15 10:00+08 = 2026-11-15T02:00:00Z
+      const tNov = Date.UTC(2026, 10, 15, 2, 0, 0)
+      const tDecMorning = Date.UTC(2026, 11, 1, 1, 30, 0)
+      const tDecNight = Date.UTC(2026, 11, 1, 13, 15, 0)
+
+      const m1 = repo.ingestMessage({
+        guildId: '1001',
+        msgId: 's1',
+        channelId: '1001',
+        selfId: 'bot',
+        userId: 'u1',
+        timestamp: tNov,
+        segments: [{ type: 'text', text: '旧消息 alpha_100%' }],
+        plainText: '旧消息 alpha_100%',
+        hasLink: true,
+        links: [
+          {
+            url: 'https://github.com/koishijs/koishi?q=100%_test',
+            domain: 'github.com',
+            title: 'Koishi Framework 100%_test',
+            desc: 'chatbot framework',
+            kind: 'url',
+          },
+        ],
+        senderIdentity: { guildId: '1001', userId: 'u1', nickname: 'AliceNick', card: 'AliceCard' },
+        guildName: '旧摄影群',
+      })
+
+      const m2 = repo.ingestMessage({
+        guildId: '1001',
+        msgId: 's2',
+        channelId: '1001',
+        selfId: 'bot',
+        userId: 'u1',
+        timestamp: tDecMorning,
+        segments: [{ type: 'text', text: '早安讨论 alpha' }],
+        plainText: '早安讨论 alpha',
+        hasMedia: true,
+        hasForward: true,
+        senderIdentity: { guildId: '1001', userId: 'u1', nickname: 'AliceNick', card: 'AliceNewCard' },
+        guildName: '摄影交流群',
+      })
+
+      const m3 = repo.ingestMessage({
+        guildId: '1001',
+        msgId: 's3',
+        channelId: '1001',
+        selfId: 'bot',
+        userId: 'u2',
+        timestamp: tDecNight,
+        segments: [{ type: 'text', text: '爆笑神图 alpha' }],
+        plainText: '爆笑神图 alpha',
+        hasFile: true,
+        hasLink: true,
+        links: [
+          {
+            url: 'https://docs.github.com/zh',
+            domain: 'docs.github.com',
+            title: 'GitHub Docs',
+            kind: 'json',
+          },
+        ],
+        senderIdentity: { guildId: '1001', userId: 'u2', nickname: 'BobNick', card: '' },
+        guildName: '摄影交流群',
+      })
+
+      // Bot and recalled messages must be excluded by default
+      repo.ingestMessage({
+        guildId: '1001',
+        msgId: 's-bot',
+        channelId: '1001',
+        selfId: 'bot',
+        userId: 'bot',
+        timestamp: tDecNight + 1000,
+        segments: [{ type: 'text', text: 'bot alpha' }],
+        plainText: 'bot alpha',
+        isBot: true,
+        hasLink: true,
+        links: [{ url: 'https://github.com/bot', domain: 'github.com', title: 'Bot link', kind: 'url' }],
+      })
+      repo.ingestMessage({
+        guildId: '1001',
+        msgId: 's-rec',
+        channelId: '1001',
+        selfId: 'bot',
+        userId: 'u2',
+        timestamp: tDecNight + 2000,
+        segments: [{ type: 'text', text: 'recalled alpha' }],
+        plainText: 'recalled alpha',
+        hasLink: true,
+        links: [{ url: 'https://github.com/rec', domain: 'github.com', title: 'Recalled link', kind: 'url' }],
+      })
+      repo.markRecalled('1001', 's-rec', 'u2', tDecNight + 2500)
+
+      // Another guild with full-width + zero-width name for fuzzy guild resolution
+      repo.ingestMessage({
+        guildId: '2002',
+        msgId: 'o1',
+        channelId: '2002',
+        selfId: 'bot',
+        userId: 'u9',
+        timestamp: tDecNight,
+        segments: [{ type: 'text', text: 'hello' }],
+        plainText: 'hello',
+        guildName: '\u200BＰｈｏｔｏ\u3164摄影二手群',
+      })
+
+      // Multiple distinct emoji reactions on m3 (must NOT double-count m3 in messageCount!)
+      repo.recordReaction({
+        guildId: '1001',
+        msgId: 's3',
+        msgSeq: m3.seq,
+        emojiId: '424',
+        userId: 'u1',
+        action: 'add',
+        timestamp: tDecNight + 500,
+      })
+      repo.recordReaction({
+        guildId: '1001',
+        msgId: 's3',
+        msgSeq: m3.seq,
+        emojiId: '66',
+        userId: 'u3',
+        action: 'add',
+        timestamp: tDecNight + 600,
+      })
+      repo.recordReaction({
+        guildId: '1001',
+        msgId: 's3',
+        msgSeq: m3.seq,
+        emojiId: '66',
+        userId: 'u4',
+        action: 'add',
+        timestamp: tDecNight + 700,
+      })
+
+      repo.insertGroupEvent({
+        guildId: '1001',
+        type: 'essence',
+        operatorId: 'u1',
+        targetId: 's3',
+        payload: {},
+        timestamp: tDecNight + 800,
+      })
+
+      // 1. getGuildActivityStats
+      const stats = repo.getGuildActivityStats('1001', tNov - 1000, tDecNight + 10_000, {
+        tzOffsetMinutes: 480,
+      })
+      expect(stats.totalMessages).toBe(3)
+      expect(stats.activeUsers).toBe(2)
+      expect(stats.mediaCount).toBe(1)
+      expect(stats.linkCount).toBe(2)
+      expect(stats.forwardCount).toBe(1)
+      expect(stats.fileCount).toBe(1)
+      expect(stats.hourlyDistribution).toHaveLength(24)
+      expect(stats.hourlyDistribution[9]).toBe(1)
+      expect(stats.hourlyDistribution[10]).toBe(1)
+      expect(stats.hourlyDistribution[21]).toBe(1)
+      expect(stats.topSpeakers[0]).toMatchObject({ userId: 'u1', count: 2, card: 'AliceNewCard' })
+      expect(stats.topSpeakers[1]).toMatchObject({ userId: 'u2', count: 1, nickname: 'BobNick' })
+      expect(stats.topReactedMessages).toHaveLength(1)
+      expect(stats.topReactedMessages[0]).toMatchObject({ seq: m3.seq, msgId: 's3', totalReactions: 3 })
+      expect(stats.eventCounts).toEqual({ essence: 1 })
+
+      // 2. queryLinks
+      expect(repo.queryLinks({ guildIds: [] })).toEqual([])
+      const ghLinks = repo.queryLinks({ guildIds: ['1001'], domain: 'github.com' })
+      expect(ghLinks.map((l) => l.msg_id)).toEqual(['s3', 's1'])
+      expect(ghLinks[1].sender_card).toBe('AliceNewCard')
+      expect(repo.queryLinks({ guildIds: ['1001'], keyword: '100%_test' }).map((l) => l.msg_id)).toEqual(['s1'])
+      expect(repo.queryLinks({ guildIds: ['1001'], kind: 'json' }).map((l) => l.msg_id)).toEqual(['s3'])
+      expect(
+        repo.queryLinks({ guildIds: ['1001'], includeBot: true, includeRecalled: true }).map((l) => l.msg_id),
+      ).toHaveLength(4)
+
+      // 3. searchMessageStats
+      expect(repo.searchMessageStats({ guildIds: [] })).toEqual({
+        total: 0,
+        earliestTimestamp: null,
+        latestTimestamp: null,
+        byMonth: [],
+        byUser: [],
+      })
+      const searchStats = repo.searchMessageStats({ guildIds: ['1001'], keyword: 'alpha' })
+      expect(searchStats.total).toBe(3)
+      expect(searchStats.earliestTimestamp).toBe(tNov)
+      expect(searchStats.latestTimestamp).toBe(tDecNight)
+      expect(searchStats.byMonth).toEqual([
+        { month: '2026-12', count: 2 },
+        { month: '2026-11', count: 1 },
+      ])
+      expect(searchStats.byUser).toEqual([
+        { userId: 'u1', count: 2 },
+        { userId: 'u2', count: 1 },
+      ])
+
+      // 4. findHotWindows (must NOT inflate messageCount when s3 has 2 emoji rows)
+      const hot = repo.findHotWindows('1001', tNov - 1000, tDecNight + 10_000, {
+        bucketHours: 2,
+        limit: 5,
+      })
+      expect(hot).toHaveLength(3)
+      expect(hot[0].messageCount).toBe(1)
+      expect(hot[0].reactionTotal).toBe(3)
+      expect(hot[0].heatScore).toBe(1 + 3 * 3)
+      expect(hot[0].sampleSeqs).toEqual([m3.seq])
+      expect(hot.some((w) => w.sampleSeqs.includes(m1.seq))).toBe(true)
+      expect(hot.some((w) => w.sampleSeqs.includes(m2.seq))).toBe(true)
+
+      const midFrom = tDecNight - 100
+      const midTo = tDecNight + 100
+      const clampedHot = repo.findHotWindows('1001', midFrom, midTo, { bucketHours: 2, limit: 5 })
+      expect(clampedHot).toHaveLength(1)
+      expect(clampedHot[0].startTs).toBeGreaterThanOrEqual(midFrom)
+      expect(clampedHot[0].endTs).toBeLessThanOrEqual(midTo)
+      expect(clampedHot[0].sampleSeqs).toEqual([m3.seq])
+
+      // 5. listGuilds & resolveGuildByName
+      // listGuilds counts all persisted rows in messages (including bot + recalled)
+      const guilds = repo.listGuilds()
+      expect(guilds).toEqual([
+        { guildId: '1001', latestName: '摄影交流群', messageCount: 5, lastMessageAt: tDecNight + 2000 },
+        { guildId: '2002', latestName: '\u200BＰｈｏｔｏ\u3164摄影二手群', messageCount: 1, lastMessageAt: tDecNight },
+      ])
+      expect(repo.resolveGuildByName('1001')[0]).toMatchObject({ guildId: '1001', matchScore: 100 })
+      expect(repo.resolveGuildByName('\u200B１００１')[0]).toMatchObject({ guildId: '1001', matchScore: 100 })
+      expect(repo.resolveGuildByName('photo')[0]).toMatchObject({ guildId: '2002', matchScore: 80 })
+      expect(repo.resolveGuildByName('摄影').map((m) => m.guildId)).toEqual(['1001', '2002'])
+      expect(repo.resolveGuildByName('旧摄影群')[0]).toMatchObject({
+        guildId: '1001',
+        isLatestName: false,
+        matchScore: 60,
+      })
+    } finally {
+      db.close()
+    }
+  })
 })

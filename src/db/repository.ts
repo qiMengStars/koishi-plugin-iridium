@@ -2,13 +2,21 @@ import type { SqliteDatabase } from './sqlite'
 import type {
   AnalysisStatus,
   AvatarHistoryRecord,
+  EnrichedLinkRecord,
   EnrichedMessage,
   ForwardNodeRecord,
   ForwardTreeNode,
   GroupEventQuery,
   GroupEventRecord,
+  GuildActivityStats,
+  GuildActivityStatsOptions,
   GuildNameRecord,
+  GuildSearchMatch,
+  GuildSummaryRecord,
+  HotWindowOptions,
+  HotWindowRecord,
   HydratedMediaItem,
+  LinkQuery,
   MediaAssetRecord,
   MediaCategory,
   MediaFileStatus,
@@ -19,6 +27,8 @@ import type {
   MessageQuery,
   MessageRecord,
   MessageRef,
+  MessageSearchStats,
+  MessageSearchStatsOptions,
   ReactionCountRecord,
   ReactionLogRecord,
   ReplySnapshot,
@@ -196,6 +206,15 @@ function escapeLike(value: string): string {
 
 function escapeFtsPhrase(value: string): string {
   return `"${value.replace(/"/g, '""')}"`
+}
+
+function normalizeSearchText(input: string): string {
+  return input
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u3164\u2800\p{Cc}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
 }
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -984,18 +1003,22 @@ export class IridiumRepository {
     return row?.max_seq ?? null
   }
 
-  queryMessages(filter: MessageQuery): EnrichedMessage[] {
+  private buildMessageWhereClause(filter: MessageQuery): {
+    empty: boolean
+    whereSql: string
+    params: unknown[]
+  } {
     const where: string[] = []
     const params: unknown[] = []
 
     if (filter.guildIds !== undefined) {
-      if (filter.guildIds.length === 0) return []
+      if (filter.guildIds.length === 0) return { empty: true, whereSql: '', params: [] }
       where.push(`m.guild_id IN (${filter.guildIds.map(() => '?').join(', ')})`)
       params.push(...filter.guildIds)
     }
 
     if (filter.userIds !== undefined) {
-      if (filter.userIds.length === 0) return []
+      if (filter.userIds.length === 0) return { empty: true, whereSql: '', params: [] }
       where.push(`m.user_id IN (${filter.userIds.map(() => '?').join(', ')})`)
       params.push(...filter.userIds)
     }
@@ -1159,7 +1182,17 @@ export class IridiumRepository {
       }
     }
 
-    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+    return {
+      empty: false,
+      whereSql: where.length > 0 ? `WHERE ${where.join(' AND ')}` : '',
+      params,
+    }
+  }
+
+  queryMessages(filter: MessageQuery): EnrichedMessage[] {
+    const built = this.buildMessageWhereClause(filter)
+    if (built.empty) return []
+
     const dir = filter.order === 'asc' ? 'ASC' : 'DESC'
     const limit = Math.min(500, Math.max(1, Math.trunc(filter.limit ?? 50)))
     const offset = Math.max(0, Math.trunc(filter.offset ?? 0))
@@ -1167,13 +1200,513 @@ export class IridiumRepository {
     const rows = this.db
       .prepare(
         `SELECT m.* FROM messages m
-         ${whereSql}
+         ${built.whereSql}
          ORDER BY m.timestamp ${dir}, m.seq ${dir}
          LIMIT ? OFFSET ?`,
       )
-      .all<MessageRecord>(...params, limit, offset)
+      .all<MessageRecord>(...built.params, limit, offset)
 
     return this.hydrateMessages(rows, filter.expand)
+  }
+
+  searchMessageStats(
+    filter: MessageQuery,
+    options?: MessageSearchStatsOptions,
+  ): MessageSearchStats {
+    const built = this.buildMessageWhereClause(filter)
+    if (built.empty) {
+      return {
+        total: 0,
+        earliestTimestamp: null,
+        latestTimestamp: null,
+        byMonth: [],
+        byUser: [],
+      }
+    }
+
+    const tzOffsetMs = Math.trunc((options?.tzOffsetMinutes ?? 480) * 60_000)
+    const topUsersLimit = Math.min(50, Math.max(1, Math.trunc(options?.topUsersLimit ?? 15)))
+
+    const summary = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total, MIN(m.timestamp) AS earliest, MAX(m.timestamp) AS latest
+         FROM messages m
+         ${built.whereSql}`,
+      )
+      .get<{ total: number; earliest: number | null; latest: number | null }>(...built.params)
+
+    const byMonth = this.db
+      .prepare(
+        `SELECT strftime('%Y-%m', (m.timestamp + ?) / 1000.0, 'unixepoch') AS month,
+                COUNT(*) AS count
+         FROM messages m
+         ${built.whereSql}
+         GROUP BY month
+         ORDER BY month DESC`,
+      )
+      .all<{ month: string; count: number }>(tzOffsetMs, ...built.params)
+
+    const byUser = this.db
+      .prepare(
+        `SELECT m.user_id AS userId, COUNT(*) AS count
+         FROM messages m
+         ${built.whereSql}
+         GROUP BY m.user_id
+         ORDER BY count DESC, m.user_id ASC
+         LIMIT ?`,
+      )
+      .all<{ userId: string; count: number }>(...built.params, topUsersLimit)
+
+    return {
+      total: Number(summary?.total ?? 0),
+      earliestTimestamp: summary?.earliest ?? null,
+      latestTimestamp: summary?.latest ?? null,
+      byMonth: byMonth.map((r) => ({ month: r.month, count: Number(r.count) })),
+      byUser: byUser.map((r) => ({ userId: r.userId, count: Number(r.count) })),
+    }
+  }
+
+  getGuildActivityStats(
+    guildId: string,
+    from: number,
+    to: number,
+    options?: GuildActivityStatsOptions,
+  ): GuildActivityStats {
+    const includeBot = options?.includeBot ?? false
+    const includeRecalled = options?.includeRecalled ?? false
+    const tzOffsetMs = Math.trunc((options?.tzOffsetMinutes ?? 480) * 60_000)
+    const topLimit = Math.min(50, Math.max(1, Math.trunc(options?.topLimit ?? 10)))
+
+    const where: string[] = ['m.guild_id = ?', 'm.timestamp >= ?', 'm.timestamp <= ?']
+    const params: unknown[] = [guildId, from, to]
+    if (!includeRecalled) where.push('m.recalled = 0')
+    if (!includeBot) where.push('m.is_bot = 0')
+    const whereSql = `WHERE ${where.join(' AND ')}`
+
+    const totals = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS totalMessages,
+           COUNT(DISTINCT m.user_id) AS activeUsers,
+           COALESCE(SUM(m.has_media), 0) AS mediaCount,
+           COALESCE(SUM(m.has_link), 0) AS linkCount,
+           COALESCE(SUM(m.has_forward), 0) AS forwardCount,
+           COALESCE(SUM(m.has_file), 0) AS fileCount
+         FROM messages m
+         ${whereSql}`,
+      )
+      .get<{
+        totalMessages: number
+        activeUsers: number
+        mediaCount: number
+        linkCount: number
+        forwardCount: number
+        fileCount: number
+      }>(...params)
+
+    const hourlyDistribution = new Array<number>(24).fill(0)
+    const hourRows = this.db
+      .prepare(
+        `SELECT CAST(strftime('%H', (m.timestamp + ?) / 1000.0, 'unixepoch') AS INTEGER) AS hour,
+                COUNT(*) AS count
+         FROM messages m
+         ${whereSql}
+         GROUP BY hour`,
+      )
+      .all<{ hour: number; count: number }>(tzOffsetMs, ...params)
+    for (const row of hourRows) {
+      if (row.hour >= 0 && row.hour < 24) {
+        hourlyDistribution[row.hour] = Number(row.count)
+      }
+    }
+
+    const speakerRows = this.db
+      .prepare(
+        `SELECT m.user_id AS userId, COUNT(*) AS count
+         FROM messages m
+         ${whereSql}
+         GROUP BY m.user_id
+         ORDER BY count DESC, m.user_id ASC
+         LIMIT ?`,
+      )
+      .all<{ userId: string; count: number }>(...params, topLimit)
+
+    const topSpeakers = speakerRows.map((s) => {
+      const idRow = this.db
+        .prepare(
+          `SELECT card, nickname
+           FROM member_identities
+           WHERE guild_id = ? AND user_id = ?
+           ORDER BY last_seen DESC, id DESC
+           LIMIT 1`,
+        )
+        .get<{ card: string; nickname: string }>(guildId, s.userId)
+      return {
+        userId: s.userId,
+        count: Number(s.count),
+        card: idRow?.card,
+        nickname: idRow?.nickname,
+      }
+    })
+
+    const topReactedMessages = this.db
+      .prepare(
+        `SELECT m.seq,
+                m.msg_id AS msgId,
+                m.user_id AS userId,
+                m.timestamp,
+                m.plain_text AS plainText,
+                rc.total_reactions AS totalReactions
+         FROM (
+           SELECT guild_id, msg_id, SUM(count) AS total_reactions
+           FROM reaction_counts
+           WHERE guild_id = ? AND count > 0
+           GROUP BY guild_id, msg_id
+         ) rc
+         JOIN messages m ON m.guild_id = rc.guild_id AND m.msg_id = rc.msg_id
+         ${whereSql}
+         ORDER BY rc.total_reactions DESC, m.timestamp DESC
+         LIMIT ?`,
+      )
+      .all<{
+        seq: number
+        msgId: string
+        userId: string
+        timestamp: number
+        plainText: string
+        totalReactions: number
+      }>(guildId, ...params, topLimit)
+      .map((r) => ({ ...r, totalReactions: Number(r.totalReactions) }))
+
+    const eventRows = this.db
+      .prepare(
+        `SELECT type, COUNT(*) AS count
+         FROM group_events
+         WHERE guild_id = ? AND timestamp >= ? AND timestamp <= ?
+         GROUP BY type`,
+      )
+      .all<{ type: string; count: number }>(guildId, from, to)
+    const eventCounts: Record<string, number> = {}
+    for (const row of eventRows) {
+      eventCounts[row.type] = Number(row.count)
+    }
+
+    return {
+      guildId,
+      from,
+      to,
+      totalMessages: Number(totals?.totalMessages ?? 0),
+      activeUsers: Number(totals?.activeUsers ?? 0),
+      mediaCount: Number(totals?.mediaCount ?? 0),
+      linkCount: Number(totals?.linkCount ?? 0),
+      forwardCount: Number(totals?.forwardCount ?? 0),
+      fileCount: Number(totals?.fileCount ?? 0),
+      hourlyDistribution,
+      topSpeakers,
+      topReactedMessages,
+      eventCounts,
+    }
+  }
+
+  queryLinks(filter: LinkQuery): EnrichedLinkRecord[] {
+    const where: string[] = []
+    const params: unknown[] = []
+
+    if (filter.guildIds !== undefined) {
+      if (filter.guildIds.length === 0) return []
+      where.push(`ml.guild_id IN (${filter.guildIds.map(() => '?').join(', ')})`)
+      params.push(...filter.guildIds)
+    }
+
+    if (filter.userIds !== undefined) {
+      if (filter.userIds.length === 0) return []
+      where.push(`m.user_id IN (${filter.userIds.map(() => '?').join(', ')})`)
+      params.push(...filter.userIds)
+    }
+
+    if (filter.from !== undefined) {
+      where.push('m.timestamp >= ?')
+      params.push(filter.from)
+    }
+
+    if (filter.to !== undefined) {
+      where.push('m.timestamp <= ?')
+      params.push(filter.to)
+    }
+
+    if (!filter.includeRecalled) {
+      where.push('m.recalled = 0')
+    }
+
+    if (!filter.includeBot) {
+      where.push('m.is_bot = 0')
+    }
+
+    if (filter.domain !== undefined && filter.domain.trim().length > 0) {
+      const domain = filter.domain.trim().toLowerCase()
+      const subDomainLike = `%.${escapeLike(domain)}`
+      where.push("(LOWER(ml.domain) = ? OR LOWER(ml.domain) LIKE ? ESCAPE '\\')")
+      params.push(domain, subDomainLike)
+    }
+
+    if (filter.kind !== undefined) {
+      where.push('ml.kind = ?')
+      params.push(filter.kind)
+    }
+
+    if (filter.keyword !== undefined && filter.keyword.trim().length > 0) {
+      const like = `%${escapeLike(filter.keyword.trim())}%`
+      where.push("(ml.url LIKE ? ESCAPE '\\' OR ml.title LIKE ? ESCAPE '\\' OR ml.desc LIKE ? ESCAPE '\\')")
+      params.push(like, like, like)
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+    const dir = filter.order === 'asc' ? 'ASC' : 'DESC'
+    const limit = Math.min(500, Math.max(1, Math.trunc(filter.limit ?? 50)))
+    const offset = Math.max(0, Math.trunc(filter.offset ?? 0))
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+           ml.id,
+           ml.msg_seq,
+           m.msg_id,
+           ml.guild_id,
+           m.user_id,
+           m.timestamp,
+           ml.url,
+           ml.domain,
+           ml.title,
+           ml.desc,
+           ml.kind
+         FROM message_links ml
+         JOIN messages m ON m.seq = ml.msg_seq
+         ${whereSql}
+         ORDER BY m.timestamp ${dir}, ml.id ${dir}
+         LIMIT ? OFFSET ?`,
+      )
+      .all<EnrichedLinkRecord>(...params, limit, offset)
+
+    const identityCache = new Map<string, { card: string; nickname: string } | null>()
+    const getLatestIdentity = (guildId: string, userId: string) => {
+      const key = `${guildId}\0${userId}`
+      if (identityCache.has(key)) return identityCache.get(key) ?? null
+      const found =
+        this.db
+          .prepare(
+            `SELECT card, nickname
+             FROM member_identities
+             WHERE guild_id = ? AND user_id = ?
+             ORDER BY last_seen DESC, id DESC
+             LIMIT 1`,
+          )
+          .get<{ card: string; nickname: string }>(guildId, userId) ?? null
+      identityCache.set(key, found)
+      return found
+    }
+
+    return rows.map((row) => {
+      const id = getLatestIdentity(row.guild_id, row.user_id)
+      return {
+        ...row,
+        sender_card: id?.card ?? null,
+        sender_nickname: id?.nickname ?? null,
+      }
+    })
+  }
+
+  findHotWindows(
+    guildId: string,
+    from: number,
+    to: number,
+    options?: HotWindowOptions,
+  ): HotWindowRecord[] {
+    const bucketHours = Math.max(1, Math.min(24, Math.trunc(options?.bucketHours ?? 2)))
+    const bucketMs = bucketHours * 3_600_000
+    const limit = Math.min(50, Math.max(1, Math.trunc(options?.limit ?? 10)))
+    const includeBot = options?.includeBot ?? false
+    const includeRecalled = options?.includeRecalled ?? false
+
+    const where: string[] = ['m.guild_id = ?', 'm.timestamp >= ?', 'm.timestamp <= ?']
+    const params: unknown[] = [guildId, from, to]
+    if (!includeRecalled) where.push('m.recalled = 0')
+    if (!includeBot) where.push('m.is_bot = 0')
+    const whereSql = `WHERE ${where.join(' AND ')}`
+
+    const buckets = this.db
+      .prepare(
+        `SELECT
+           CAST(m.timestamp / ? AS INTEGER) AS bucket,
+           COUNT(*) AS messageCount,
+           COUNT(DISTINCT m.user_id) AS activeUsers,
+           COALESCE(SUM(rc.total_reactions), 0) AS reactionTotal,
+           (COUNT(*) + COALESCE(SUM(rc.total_reactions), 0) * 3) AS heatScore
+         FROM messages m
+         LEFT JOIN (
+           SELECT guild_id, msg_id, SUM(count) AS total_reactions
+           FROM reaction_counts
+           WHERE guild_id = ? AND count > 0
+           GROUP BY guild_id, msg_id
+         ) rc ON rc.guild_id = m.guild_id AND rc.msg_id = m.msg_id
+         ${whereSql}
+         GROUP BY bucket
+         ORDER BY heatScore DESC, messageCount DESC, bucket DESC
+         LIMIT ?`,
+      )
+      .all<{
+        bucket: number
+        messageCount: number
+        activeUsers: number
+        reactionTotal: number
+        heatScore: number
+      }>(bucketMs, guildId, ...params, limit)
+
+    return buckets.map((b) => {
+      const startTs = Math.max(from, b.bucket * bucketMs)
+      const endTs = Math.min(to, b.bucket * bucketMs + bucketMs - 1)
+      const sampleWhere = ['m.guild_id = ?', 'm.timestamp >= ?', 'm.timestamp <= ?']
+      const sampleParams: unknown[] = [guildId, startTs, endTs]
+      if (!includeRecalled) sampleWhere.push('m.recalled = 0')
+      if (!includeBot) sampleWhere.push('m.is_bot = 0')
+
+      const sampleRows = this.db
+        .prepare(
+          `SELECT m.seq
+           FROM messages m
+           LEFT JOIN (
+             SELECT guild_id, msg_id, SUM(count) AS total_reactions
+             FROM reaction_counts
+             WHERE guild_id = ? AND count > 0
+             GROUP BY guild_id, msg_id
+           ) rc ON rc.guild_id = m.guild_id AND rc.msg_id = m.msg_id
+           WHERE ${sampleWhere.join(' AND ')}
+           ORDER BY COALESCE(rc.total_reactions, 0) DESC, m.timestamp ASC, m.seq ASC
+           LIMIT 3`,
+        )
+        .all<{ seq: number }>(guildId, ...sampleParams)
+
+      return {
+        startTs,
+        endTs,
+        messageCount: Number(b.messageCount),
+        activeUsers: Number(b.activeUsers),
+        reactionTotal: Number(b.reactionTotal),
+        heatScore: Number(b.heatScore),
+        sampleSeqs: sampleRows.map((s) => s.seq),
+      }
+    })
+  }
+
+  listGuilds(): GuildSummaryRecord[] {
+    const guildIdsRows = this.db
+      .prepare(
+        `SELECT guild_id FROM messages
+         UNION
+         SELECT guild_id FROM guild_names
+         ORDER BY guild_id ASC`,
+      )
+      .all<{ guild_id: string }>()
+
+    const statsRows = this.db
+      .prepare(
+        `SELECT guild_id, COUNT(*) AS messageCount, MAX(timestamp) AS lastMessageAt
+         FROM messages
+         GROUP BY guild_id`,
+      )
+      .all<{ guild_id: string; messageCount: number; lastMessageAt: number | null }>()
+    const statsMap = new Map(statsRows.map((r) => [r.guild_id, r]))
+
+    const nameRows = this.db
+      .prepare(
+        `SELECT guild_id, name
+         FROM guild_names
+         ORDER BY last_seen DESC, first_seen DESC, id DESC`,
+      )
+      .all<{ guild_id: string; name: string }>()
+    const latestNameMap = new Map<string, string>()
+    for (const row of nameRows) {
+      if (!latestNameMap.has(row.guild_id)) {
+        latestNameMap.set(row.guild_id, row.name)
+      }
+    }
+
+    return guildIdsRows.map((g) => {
+      const st = statsMap.get(g.guild_id)
+      return {
+        guildId: g.guild_id,
+        latestName: latestNameMap.get(g.guild_id) ?? g.guild_id,
+        messageCount: Number(st?.messageCount ?? 0),
+        lastMessageAt: st?.lastMessageAt ?? null,
+      }
+    })
+  }
+
+  resolveGuildByName(query: string): GuildSearchMatch[] {
+    const trimmed = query.trim()
+    const normQuery = normalizeSearchText(trimmed)
+    if (!trimmed || !normQuery) return []
+
+    const guildRows = this.db
+      .prepare(
+        `SELECT guild_id FROM messages
+         UNION
+         SELECT guild_id FROM guild_names`,
+      )
+      .all<{ guild_id: string }>()
+
+    const nameRows = this.db
+      .prepare(
+        `SELECT guild_id, name
+         FROM guild_names
+         ORDER BY last_seen DESC, first_seen DESC, id DESC`,
+      )
+      .all<{ guild_id: string; name: string }>()
+
+    const namesByGuild = new Map<string, string[]>()
+    for (const row of nameRows) {
+      let arr = namesByGuild.get(row.guild_id)
+      if (!arr) {
+        arr = []
+        namesByGuild.set(row.guild_id, arr)
+      }
+      arr.push(row.name)
+    }
+
+    const matches: GuildSearchMatch[] = []
+    for (const g of guildRows) {
+      const guildId = g.guild_id
+      const names = namesByGuild.get(guildId) ?? []
+      const latestName = names[0] ?? guildId
+
+      let best: GuildSearchMatch | null = null
+      const consider = (matchedName: string, isLatestName: boolean, matchScore: number) => {
+        if (!best || matchScore > best.matchScore) {
+          best = { guildId, latestName, matchedName, isLatestName, matchScore }
+        }
+      }
+
+      if (guildId === trimmed || guildId === normQuery) {
+        consider(latestName, true, 100)
+      }
+
+      names.forEach((name, idx) => {
+        const isLatest = idx === 0
+        const normName = normalizeSearchText(name)
+        if (!normName) return
+        if (isLatest) {
+          if (normName === normQuery) consider(name, true, 90)
+          else if (normName.startsWith(normQuery)) consider(name, true, 80)
+          else if (normName.includes(normQuery)) consider(name, true, 70)
+        } else {
+          if (normName === normQuery) consider(name, false, 60)
+          else if (normName.includes(normQuery)) consider(name, false, 50)
+        }
+      })
+
+      if (best) matches.push(best)
+    }
+
+    return matches.sort((a, b) => b.matchScore - a.matchScore || a.guildId.localeCompare(b.guildId))
   }
 
   getContextWindow(

@@ -567,8 +567,120 @@ export interface CleanupResult {
   quotaExceededAfterCleanup: boolean
 }
 
+export interface GuildActivityStatsOptions {
+  includeBot?: boolean
+  includeRecalled?: boolean
+  tzOffsetMinutes?: number
+  topLimit?: number
+}
+
+export interface GuildActivityStats {
+  guildId: string
+  from: number
+  to: number
+  totalMessages: number
+  activeUsers: number
+  mediaCount: number
+  linkCount: number
+  forwardCount: number
+  fileCount: number
+  hourlyDistribution: number[]
+  topSpeakers: Array<{ userId: string; count: number; card?: string; nickname?: string }>
+  topReactedMessages: Array<{
+    seq: number
+    msgId: string
+    userId: string
+    timestamp: number
+    plainText: string
+    totalReactions: number
+  }>
+  eventCounts: Record<string, number>
+}
+
+export interface LinkQuery {
+  guildIds?: string[]
+  from?: number
+  to?: number
+  userIds?: string[]
+  domain?: string
+  keyword?: string
+  kind?: 'url' | 'json' | 'xml'
+  includeRecalled?: boolean
+  includeBot?: boolean
+  order?: 'asc' | 'desc'
+  limit?: number
+  offset?: number
+}
+
+export interface EnrichedLinkRecord {
+  id: number
+  msg_seq: number
+  msg_id: string
+  guild_id: string
+  user_id: string
+  timestamp: number
+  url: string
+  domain: string
+  title: string | null
+  desc: string | null
+  kind: 'url' | 'json' | 'xml'
+  sender_card?: string | null
+  sender_nickname?: string | null
+}
+
+export interface MessageSearchStatsOptions {
+  tzOffsetMinutes?: number
+  topUsersLimit?: number
+}
+
+export interface MessageSearchStats {
+  total: number
+  earliestTimestamp: number | null
+  latestTimestamp: number | null
+  byMonth: Array<{ month: string; count: number }>
+  byUser: Array<{ userId: string; count: number }>
+}
+
+export interface HotWindowOptions {
+  bucketHours?: number
+  limit?: number
+  includeBot?: boolean
+  includeRecalled?: boolean
+}
+
+export interface HotWindowRecord {
+  startTs: number
+  endTs: number
+  messageCount: number
+  activeUsers: number
+  reactionTotal: number
+  heatScore: number
+  sampleSeqs: number[]
+}
+
+export interface GuildSummaryRecord {
+  guildId: string
+  latestName: string
+  messageCount: number
+  lastMessageAt: number | null
+}
+
+export interface GuildSearchMatch {
+  guildId: string
+  latestName: string
+  matchedName: string
+  isLatestName: boolean
+  matchScore: number
+}
+
 export interface IridiumServiceApi {
   queryMessages(filter: MessageQuery): EnrichedMessage[]
+  getGuildActivityStats(guildId: string, from: number, to: number, options?: GuildActivityStatsOptions): GuildActivityStats
+  queryLinks(filter: LinkQuery): EnrichedLinkRecord[]
+  searchMessageStats(filter: MessageQuery, options?: MessageSearchStatsOptions): MessageSearchStats
+  findHotWindows(guildId: string, from: number, to: number, options?: HotWindowOptions): HotWindowRecord[]
+  listGuilds(): GuildSummaryRecord[]
+  resolveGuildByName(query: string): GuildSearchMatch[]
   getContextWindow(ref: MessageRef, before?: number, after?: number, options?: { includeRecalled?: boolean; includeBot?: boolean; expand?: MessageExpandOptions }): EnrichedMessage[]
   getForwardTree(rootMsgSeq: number): ForwardTreeNode[]
   getReplyChain(ref: MessageRef, maxDepth?: number): EnrichedMessage[]

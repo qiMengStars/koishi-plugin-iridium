@@ -67,8 +67,26 @@ describe('Koishi integration tests', () => {
     expect(ctx.iridium).toBeDefined()
     expect(Boolean(injectedService)).toBe(true)
     expect(typeof ctx.iridium.queryMessages).toBe('function')
+    expect(typeof ctx.iridium.getGuildActivityStats).toBe('function')
+    expect(typeof ctx.iridium.queryLinks).toBe('function')
+    expect(typeof ctx.iridium.searchMessageStats).toBe('function')
+    expect(typeof ctx.iridium.findHotWindows).toBe('function')
+    expect(typeof ctx.iridium.listGuilds).toBe('function')
+    expect(typeof ctx.iridium.resolveGuildByName).toBe('function')
     expect(typeof (injectedService as { queryMessages?: unknown }).queryMessages).toBe('function')
     expect(ctx.iridium.queryMessages({})).toEqual([])
+    expect(ctx.iridium.queryLinks({})).toEqual([])
+    expect(ctx.iridium.listGuilds()).toEqual([])
+    expect(ctx.iridium.resolveGuildByName('none')).toEqual([])
+    expect(ctx.iridium.searchMessageStats({})).toEqual({
+      total: 0,
+      earliestTimestamp: null,
+      latestTimestamp: null,
+      byMonth: [],
+      byUser: [],
+    })
+    expect(ctx.iridium.findHotWindows('g1', 0, 1000)).toEqual([])
+    expect(ctx.iridium.getGuildActivityStats('g1', 0, 1000).totalMessages).toBe(0)
     expect((injectedService as { queryMessages: (f: object) => unknown[] }).queryMessages({})).toEqual([])
 
     await ctx.stop()

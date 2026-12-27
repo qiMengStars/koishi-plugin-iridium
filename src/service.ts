@@ -7,17 +7,27 @@ import type { RetentionCleaner } from './retention/cleaner'
 import type {
   AvatarHistoryRecord,
   CleanupResult,
+  EnrichedLinkRecord,
   EnrichedMessage,
   ForwardTreeNode,
   GroupEventQuery,
   GroupEventRecord,
+  GuildActivityStats,
+  GuildActivityStatsOptions,
   GuildNameRecord,
+  GuildSearchMatch,
+  GuildSummaryRecord,
+  HotWindowOptions,
+  HotWindowRecord,
   IridiumServiceApi,
+  LinkQuery,
   MediaAssetRecord,
   MemberIdentityRecord,
   MessageExpandOptions,
   MessageQuery,
   MessageRef,
+  MessageSearchStats,
+  MessageSearchStatsOptions,
   ReactionCountRecord,
   ReactionLogRecord,
 } from './types'
@@ -41,6 +51,43 @@ export class IridiumService extends Service implements IridiumServiceApi {
 
   queryMessages(filter: MessageQuery): EnrichedMessage[] {
     return this.deps.repo.queryMessages(filter)
+  }
+
+  getGuildActivityStats(
+    guildId: string,
+    from: number,
+    to: number,
+    options?: GuildActivityStatsOptions,
+  ): GuildActivityStats {
+    return this.deps.repo.getGuildActivityStats(guildId, from, to, options)
+  }
+
+  queryLinks(filter: LinkQuery): EnrichedLinkRecord[] {
+    return this.deps.repo.queryLinks(filter)
+  }
+
+  searchMessageStats(
+    filter: MessageQuery,
+    options?: MessageSearchStatsOptions,
+  ): MessageSearchStats {
+    return this.deps.repo.searchMessageStats(filter, options)
+  }
+
+  findHotWindows(
+    guildId: string,
+    from: number,
+    to: number,
+    options?: HotWindowOptions,
+  ): HotWindowRecord[] {
+    return this.deps.repo.findHotWindows(guildId, from, to, options)
+  }
+
+  listGuilds(): GuildSummaryRecord[] {
+    return this.deps.repo.listGuilds()
+  }
+
+  resolveGuildByName(query: string): GuildSearchMatch[] {
+    return this.deps.repo.resolveGuildByName(query)
   }
 
   getContextWindow(
