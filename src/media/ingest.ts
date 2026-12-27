@@ -74,7 +74,7 @@ export interface MediaIngestDeps {
   enqueueJob?(
     type: 'vision_summary' | 'asr_transcribe',
     payload: { sha256: string },
-    opts?: { priority?: number },
+    opts?: { priority?: number; dedupe?: boolean },
   ): void
   emitMediaReady?(event: MediaReadyEvent): void
   fetchFn?: typeof globalThis.fetch
@@ -265,13 +265,13 @@ export function createMediaIngestHandler(deps: MediaIngestDeps): JobHandler<Medi
 
     if (shouldEnqueueVision(payload.kind, payload.isBot, deps.config)) {
       if (!existing || (existing.vision_status !== 'done' && existing.vision_status !== 'pending')) {
-        deps.enqueueJob('vision_summary', { sha256 }, { priority: 2 })
+        deps.enqueueJob('vision_summary', { sha256 }, { priority: 2, dedupe: true })
       }
     }
 
     if (shouldEnqueueAsr(payload.kind, payload.isBot, deps.config)) {
       if (!existing || (existing.asr_status !== 'done' && existing.asr_status !== 'pending')) {
-        deps.enqueueJob('asr_transcribe', { sha256 }, { priority: 2 })
+        deps.enqueueJob('asr_transcribe', { sha256 }, { priority: 2, dedupe: true })
       }
     }
   }

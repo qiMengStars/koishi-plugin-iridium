@@ -104,7 +104,8 @@ describe('Koishi integration tests', () => {
       platform: 'onebot',
       selfId: '100000000',
       status: 1,
-      adapter: { socket: fakeSocket, decoy: decoyTarget },
+      ctx,
+      adapter: { socket: fakeSocket, decoy: decoyTarget, ctx },
       internal: {
         _request: vi.fn(async (action: string, params?: Record<string, unknown>) => {
           if (action === 'get_msg' && String(params?.message_id) === '9001') {
@@ -198,35 +199,48 @@ describe('Koishi integration tests', () => {
       bot: fakeBot,
     } as never)
 
-    // Wait for async reply_backfill and send_backfill (300ms delay)
-    await wait(700)
-
-    const msgs = ctx.iridium.queryMessages({
+    // Poll up to 2500ms for async reply_backfill and send_backfill (300ms delay)
+    const deadline = Date.now() + 2500
+    let msgs = ctx.iridium.queryMessages({
       guildIds: ['1001'],
       includeBot: true,
       expand: { reply: true },
     })
-    const bobMsg = msgs.find((m) => m.msg_id === '-200')
-    expect(bobMsg).toBeDefined()
-    expect(bobMsg?.reply_to_user_id).toBe('22222')
-    expect(bobMsg?.replySnapshot?.plainText).toBe('original quoted message')
+    try {
+      while (Date.now() < deadline) {
+        if (msgs.some((m) => m.msg_id === '9001') && msgs.find((m) => m.msg_id === '-200')?.reply_to_user_id === '22222') {
+          break
+        }
+        await wait(50)
+        msgs = ctx.iridium.queryMessages({
+          guildIds: ['1001'],
+          includeBot: true,
+          expand: { reply: true },
+        })
+      }
 
-    const botMsg = msgs.find((m) => m.msg_id === '9001')
-    expect(botMsg).toBeDefined()
-    expect(botMsg?.is_bot).toBe(1)
-    expect(botMsg?.plain_text).toBe('bot reply text')
+      const bobMsg = msgs.find((m) => m.msg_id === '-200')
+      expect(bobMsg).toBeDefined()
+      expect(bobMsg?.reply_to_user_id).toBe('22222')
+      expect(bobMsg?.replySnapshot?.plainText).toBe('original quoted message')
 
-    // Verify emoji like stored null msg_seq (NOT 99999)
-    const reactions = ctx.iridium.getReactions({ guildId: '1001', msgId: '77777' })
-    expect(reactions.log).toHaveLength(1)
-    expect(reactions.log[0].msg_seq).toBeNull()
+      const botMsg = msgs.find((m) => m.msg_id === '9001')
+      expect(botMsg).toBeDefined()
+      expect(botMsg?.is_bot).toBe(1)
+      expect(botMsg?.plain_text).toBe('bot reply text')
 
-    // Socket close should detach listeners cleanly
-    fakeSocket.emit('close', {})
-    expect(listeners.get('message')?.size ?? 0).toBe(0)
-    expect(listeners.get('close')?.size ?? 0).toBe(0)
+      // Verify emoji like stored null msg_seq (NOT 99999)
+      const reactions = ctx.iridium.getReactions({ guildId: '1001', msgId: '77777' })
+      expect(reactions.log).toHaveLength(1)
+      expect(reactions.log[0].msg_seq).toBeNull()
 
-    await ctx.stop()
+      // Socket close should detach listeners cleanly
+      fakeSocket.emit('close', {})
+      expect(listeners.get('message')?.size ?? 0).toBe(0)
+      expect(listeners.get('close')?.size ?? 0).toBe(0)
+    } finally {
+      await ctx.stop()
+    }
   })
 
   it('guards targeted review edge cases: MP3 BOM, SSRF block, Vision/ASR disabled, empty ASR cache, evicting CAS, forward idempotency, emoji LIKE, midpoint identity', async () => {

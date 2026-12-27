@@ -17,43 +17,88 @@ interface SocketLike {
   removeEventListener(type: string, listener: (event: unknown) => void): void
 }
 
+const SKIP_PROP_KEYS = new Set([
+  'ctx',
+  'root',
+  'parent',
+  'caller',
+  'bots',
+  'config',
+  'logger',
+  'internal',
+  'http',
+  'server',
+  'database',
+  'model',
+])
+
 function isSocketLike(value: unknown): value is SocketLike {
   if (!value || typeof value !== 'object') return false
+  // Skip Cordis Context/service proxies by checking WebSocket characteristics safely
   const obj = value as Record<string, unknown>
+  if (typeof obj.send !== 'function' && typeof obj.readyState !== 'number') {
+    return false
+  }
   return (
     typeof obj.addEventListener === 'function' &&
-    typeof obj.removeEventListener === 'function' &&
-    (typeof obj.send === 'function' || 'readyState' in obj)
+    typeof obj.removeEventListener === 'function'
   )
 }
 
 function findSockets(bot: unknown): SocketLike[] {
   if (!bot || typeof bot !== 'object') return []
   const found = new Set<SocketLike>()
-  const inspect = (target: unknown) => {
-    if (!target || typeof target !== 'object') return
-    const rec = target as Record<PropertyKey, unknown>
+  const tryAdd = (val: unknown) => {
     try {
-      if (isSocketLike(rec.socket)) {
-        found.add(rec.socket)
+      if (isSocketLike(val)) {
+        found.add(val)
       }
     } catch {
       // ignore throwing getter
     }
-    for (const key of [...Object.getOwnPropertyNames(target), ...Object.getOwnPropertySymbols(target)]) {
+  }
+
+  const botRec = bot as Record<PropertyKey, unknown>
+  // Inspect bot.adapter (where WsClient stores socket) skipping Cordis Context properties
+  let adapter: unknown
+  try {
+    adapter = botRec.adapter
+  } catch {
+    adapter = undefined
+  }
+  if (adapter && typeof adapter === 'object') {
+    const adapterRec = adapter as Record<PropertyKey, unknown>
+    try {
+      tryAdd(adapterRec.socket)
+    } catch {
+      // ignore
+    }
+    for (const key of Object.getOwnPropertyNames(adapter)) {
+      if (SKIP_PROP_KEYS.has(key)) continue
       try {
-        const val = rec[key]
-        if (isSocketLike(val)) {
-          found.add(val)
-        }
+        tryAdd(adapterRec[key])
       } catch {
-        // ignore throwing getter
+        // ignore
+      }
+    }
+    for (const sym of Object.getOwnPropertySymbols(adapter)) {
+      try {
+        tryAdd(adapterRec[sym])
+      } catch {
+        // ignore
       }
     }
   }
 
-  inspect((bot as Record<string, unknown>).adapter)
-  inspect(bot)
+  // On bot itself, ONLY inspect own Symbols (where adapter-onebot WsServer stores kSocket)
+  for (const sym of Object.getOwnPropertySymbols(bot)) {
+    try {
+      tryAdd(botRec[sym])
+    } catch {
+      // ignore
+    }
+  }
+
   return Array.from(found)
 }
 

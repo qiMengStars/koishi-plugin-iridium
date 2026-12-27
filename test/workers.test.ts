@@ -113,6 +113,17 @@ function createInMemoryJobDb() {
             return candidates[0] ? { ...candidates[0] } : undefined
           }
 
+          if (normalized.startsWith(`SELECT id FROM jobs WHERE type = ? AND payload_json = ? AND status IN ('pending', 'running') LIMIT 1`)) {
+            const [type, payloadJson] = params
+            const found = rows.find(
+              (r) =>
+                r.type === type &&
+                r.payload_json === payloadJson &&
+                (r.status === 'pending' || r.status === 'running'),
+            )
+            return found ? { id: found.id } : undefined
+          }
+
           if (normalized.startsWith(`SELECT id FROM jobs WHERE status = 'pending' AND run_after <= ? LIMIT 1`)) {
             const [nowMs] = params
             const found = rows.find((r) => r.status === 'pending' && r.run_after <= nowMs)
@@ -323,6 +334,32 @@ describe('JobQueue', () => {
     expect(handler).toHaveBeenCalledTimes(3)
     expect(row().status).toBe('failed')
     expect(row().attempts).toBe(3)
+    await queue.stop()
+  })
+
+  it('deduplicates pending/running jobs when dedupe: true and allows re-enqueue after done', async () => {
+    const { db, rows } = createInMemoryJobDb()
+    const handler = vi.fn(async () => undefined)
+    const queue = new JobQueue({
+      db,
+      concurrency: 1,
+      pollIntervalMs: 20,
+      handlers: { vision_summary: handler },
+    })
+
+    const id1 = queue.enqueue('vision_summary', { sha256: 'abc' }, { priority: 2, dedupe: true })
+    const id2 = queue.enqueue('vision_summary', { sha256: 'abc' }, { priority: 2, dedupe: true })
+    expect(id2).toBe(id1)
+    expect(rows).toHaveLength(1)
+
+    queue.start()
+    await queue.drain()
+    expect(handler).toHaveBeenCalledTimes(1)
+    expect(rows[0].status).toBe('done')
+
+    const id3 = queue.enqueue('vision_summary', { sha256: 'abc' }, { priority: 2, dedupe: true })
+    expect(id3).not.toBe(id1)
+    expect(rows).toHaveLength(2)
     await queue.stop()
   })
 

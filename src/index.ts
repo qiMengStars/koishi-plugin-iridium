@@ -482,7 +482,7 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
       queue.enqueue(
         'forward_expand',
         { rootMsgSeq: result.seq, guildId, msgId, selfId, forwardId },
-        { priority: 10 },
+        { priority: 10, dedupe: true },
       )
     }
 
@@ -490,7 +490,7 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
       queue.enqueue(
         'reply_backfill',
         { msgSeq: result.seq, guildId, replyToMsgId: parsed.replyToMsgId, selfId },
-        { priority: 8 },
+        { priority: 8, dedupe: true },
       )
     }
 
@@ -503,7 +503,7 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
         queue.enqueue(
           'avatar_check',
           { entityType: 'user', entityId: userId, timestamp },
-          { priority: 1 },
+          { priority: 1, dedupe: true },
         )
       }
     }
@@ -514,7 +514,7 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
       queue.enqueue(
         'avatar_check',
         { entityType: 'guild', entityId: guildId, timestamp },
-        { priority: 1 },
+        { priority: 1, dedupe: true },
       )
     }
   }
@@ -900,7 +900,7 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
         if (!isGuildEnabled(guildId)) return
         getOrCreateClient(bot)
         const selfId = String((bot as { selfId?: string | number })?.selfId ?? '')
-        queue.enqueue('send_backfill', { guildId, msgId, selfId }, { priority: 9, delayMs: 300 })
+        queue.enqueue('send_backfill', { guildId, msgId, selfId }, { priority: 9, delayMs: 300, dedupe: true })
       },
     },
     logger,

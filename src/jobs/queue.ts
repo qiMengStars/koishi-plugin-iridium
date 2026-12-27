@@ -26,6 +26,7 @@ export type JobHandler<TPayload = any> = (
 export interface EnqueueOptions {
   priority?: number
   delayMs?: number
+  dedupe?: boolean
 }
 
 export interface JobQueueOptions {
@@ -136,6 +137,17 @@ export class JobQueue {
     const delayMs = Math.max(0, options?.delayMs ?? 0)
     const runAfter = this.now() + delayMs
     const payloadJson = JSON.stringify(payload ?? null)
+
+    if (options?.dedupe) {
+      const existing = this.db
+        .prepare(
+          `SELECT id FROM jobs WHERE type = ? AND payload_json = ? AND status IN ('pending', 'running') LIMIT 1`,
+        )
+        .get(type, payloadJson) as { id?: number } | undefined
+      if (existing && typeof existing.id === 'number') {
+        return existing.id
+      }
+    }
 
     const res = this.db
       .prepare(
