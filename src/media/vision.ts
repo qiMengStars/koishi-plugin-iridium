@@ -75,6 +75,7 @@ export class VisionAnalyzer {
   private readonly limiter?: RpmLimiter
   private readonly logger?: JobQueueLogger
   private readonly inFlight = new Map<string, Promise<string | null>>()
+  private readonly shutdownController = new AbortController()
 
   constructor(options: VisionAnalyzerOptions) {
     this.config = options.config
@@ -84,6 +85,10 @@ export class VisionAnalyzer {
     this.prepareFrames = options.prepareFrames
     this.limiter = options.limiter
     this.logger = options.logger
+  }
+
+  dispose(): void {
+    this.shutdownController.abort(new Error('VisionAnalyzer disposed'))
   }
 
   analyzeAsset(
@@ -145,7 +150,10 @@ export class VisionAnalyzer {
 
     this.repo.updateMediaAnalysis(sha256, { visionStatus: 'pending' })
 
-    const { signal, cleanup } = combineAbortSignals(undefined, this.config.timeoutMs)
+    const { signal, cleanup } = combineAbortSignals(
+      this.shutdownController.signal,
+      this.config.timeoutMs,
+    )
     let statusFinalized = false
     try {
       if (this.limiter) {

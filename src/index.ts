@@ -350,16 +350,18 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
           if (seqs.length === 0) break
           deletedMessages += repo.deleteMessagesBySeq(seqs)
         }
-        const orphanPaths = repo.deleteOrphanChatMedia()
-        const orphanMedia: EvictableMediaAsset[] = orphanPaths.map((localPath) => ({
-          sha256: '',
+        // Return orphans without deleting DB rows yet; cleaner unlinks files first then calls deleteOrphanAsset
+        const orphans = repo.findOrphanChatMedia()
+        const orphanMedia: EvictableMediaAsset[] = orphans.map((o) => ({
+          sha256: o.sha256,
           category: 'chat',
-          local_path: localPath,
+          local_path: o.local_path,
           size_bytes: 0,
           last_used_at: 0,
         }))
         return { deletedMessages, orphanMedia }
       },
+      deleteOrphanAsset: (sha256) => repo.deleteMediaAssetBySha(sha256),
       listOldestStoredChatMedia: (limit) => repo.getChatMediaForQuota(limit).map(toEvictable),
       markMediaEvicting: (sha256) => {
         if (sha256) repo.markMediaEvicting(sha256)
@@ -495,6 +497,11 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
     }
 
     const nowMs = Date.now()
+    if (avatarEnqueueThrottle.size > 2000 && avatarCooldownMs > 0) {
+      for (const [k, seenAt] of avatarEnqueueThrottle) {
+        if (nowMs - seenAt >= avatarCooldownMs) avatarEnqueueThrottle.delete(k)
+      }
+    }
     if (userId) {
       const userKey = `user:${userId}`
       const lastUserCheck = avatarEnqueueThrottle.get(userKey)
@@ -502,7 +509,7 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
         avatarEnqueueThrottle.set(userKey, nowMs)
         queue.enqueue(
           'avatar_check',
-          { entityType: 'user', entityId: userId, timestamp },
+          { entityType: 'user', entityId: userId },
           { priority: 1, dedupe: true },
         )
       }
@@ -513,7 +520,7 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
       avatarEnqueueThrottle.set(guildKey, nowMs)
       queue.enqueue(
         'avatar_check',
-        { entityType: 'guild', entityId: guildId, timestamp },
+        { entityType: 'guild', entityId: guildId },
         { priority: 1, dedupe: true },
       )
     }
@@ -947,7 +954,9 @@ export function apply(ctx: Context, rawConfig: Partial<IridiumConfig> = {}): voi
     checkpointTimer()
     visionLimiter.dispose()
     asrLimiter.dispose()
-    await queue.stop(5000)
+    visionAnalyzer.dispose()
+    asrTranscriber.dispose()
+    await Promise.all([cleaner.stop(5000), queue.stop(5000)])
     try {
       db.checkpoint('TRUNCATE')
     } catch (err) {

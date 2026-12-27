@@ -150,6 +150,7 @@ export class AsrTranscriber {
   private readonly limiter?: RpmLimiter
   private readonly logger?: JobQueueLogger
   private readonly inFlight = new Map<string, Promise<string | null>>()
+  private readonly shutdownController = new AbortController()
 
   constructor(options: AsrTranscriberOptions) {
     this.config = options.config
@@ -159,6 +160,10 @@ export class AsrTranscriber {
     this.silkDecoder = options.silkDecoder
     this.limiter = options.limiter
     this.logger = options.logger
+  }
+
+  dispose(): void {
+    this.shutdownController.abort(new Error('AsrTranscriber disposed'))
   }
 
   transcribeAsset(
@@ -220,7 +225,10 @@ export class AsrTranscriber {
 
     this.repo.updateMediaAnalysis(sha256, { asrStatus: 'pending' })
 
-    const { signal, cleanup } = combineAbortSignals(undefined, this.config.timeoutMs)
+    const { signal, cleanup } = combineAbortSignals(
+      this.shutdownController.signal,
+      this.config.timeoutMs,
+    )
     let statusFinalized = false
     try {
       if (this.limiter) {

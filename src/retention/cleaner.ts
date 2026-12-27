@@ -54,6 +54,7 @@ export interface RetentionRepository {
   markMediaEvicting?(sha256: string): void
   evictMediaAssetIfStatus?(sha256: string, expectedStatus: 'stored' | 'evicting'): boolean
   markMediaEvicted(sha256: string): void
+  deleteOrphanAsset?(sha256: string): void
   pruneJobs?(doneCutoffMs: number, failedCutoffMs: number): number
 }
 
@@ -198,6 +199,7 @@ export class RetentionCleaner {
   private readonly emitQuotaWarning?: (event: QuotaWarningEvent) => void
   private readonly logger?: JobQueueLogger
   private runningPromise: Promise<CleanupResult> | null = null
+  private stopController = new AbortController()
 
   constructor(options: RetentionCleanerOptions) {
     this.config = options.config
@@ -250,9 +252,13 @@ export class RetentionCleaner {
     preEvictCounter: { count: number },
   ): Promise<{ evicted: boolean; freedBytes: number }> {
     const markedEvicting = await this.maybeAnalyzeBeforeEvict(asset, preEvictCounter)
-    if (markedEvicting && asset.sha256 && this.repo.evictMediaAssetIfStatus) {
-      // Atomic CAS guard: if media_ingest concurrently re-stored the asset as 'stored', abort unlink!
-      const transitioned = this.repo.evictMediaAssetIfStatus(asset.sha256, 'evicting')
+    if (this.repo.evictMediaAssetIfStatus) {
+      if (!markedEvicting && this.repo.markMediaEvicting && asset.sha256) {
+        this.repo.markMediaEvicting(asset.sha256)
+      }
+      const transitioned = asset.sha256
+        ? this.repo.evictMediaAssetIfStatus(asset.sha256, 'evicting')
+        : false
       if (!transitioned) {
         return { evicted: false, freedBytes: 0 }
       }
@@ -265,10 +271,24 @@ export class RetentionCleaner {
     return { evicted: true, freedBytes }
   }
 
+  async stop(timeoutMs = 5000): Promise<void> {
+    this.stopController.abort(new Error('RetentionCleaner stopping'))
+    if (!this.runningPromise) return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    await Promise.race([
+      this.runningPromise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, timeoutMs))
+      }),
+    ])
+    if (timer) clearTimeout(timer)
+  }
+
   runOnce(now = Date.now()): Promise<CleanupResult> {
     if (this.runningPromise) {
       return this.runningPromise
     }
+    this.stopController = new AbortController()
     this.runningPromise = this.executeRun(now).finally(() => {
       this.runningPromise = null
     })
@@ -309,7 +329,13 @@ export class RetentionCleaner {
         for (const asset of orphanMedia) {
           if (asset.category === 'avatar') continue
           const freed = await safeUnlink(asset.local_path, mediaDir, this.logger)
-          if (asset.sha256) this.repo.markMediaEvicted(asset.sha256)
+          if (asset.sha256) {
+            if (this.repo.deleteOrphanAsset) {
+              this.repo.deleteOrphanAsset(asset.sha256)
+            } else {
+              this.repo.markMediaEvicted(asset.sha256)
+            }
+          }
           expiredMediaEvicted += 1
           freedInRun += freed
         }
@@ -322,16 +348,22 @@ export class RetentionCleaner {
 
     if (maxBytes > 0 && currentBytes > maxBytes) {
       const seen = new Set<string>()
-      while (currentBytes > maxBytes) {
-        const batch = this.repo.listOldestStoredChatMedia(EVICTION_BATCH_SIZE)
+      let fetchLimit = EVICTION_BATCH_SIZE
+      while (currentBytes > maxBytes && !this.stopController.signal.aborted) {
+        const batch = this.repo.listOldestStoredChatMedia(fetchLimit)
         const fresh = batch.filter((asset) => {
           if (seen.has(asset.sha256)) return false
           seen.add(asset.sha256)
           return true
         })
-        if (fresh.length === 0) break
+        if (fresh.length === 0) {
+          if (batch.length < fetchLimit) break
+          fetchLimit += EVICTION_BATCH_SIZE
+          continue
+        }
 
         for (const asset of fresh) {
+          if (this.stopController.signal.aborted) break
           if (asset.category === 'avatar') continue
           const res = await this.evictAssetSafely(asset, preEvictCounter)
           if (res.evicted) {

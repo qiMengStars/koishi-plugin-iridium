@@ -211,7 +211,7 @@ function escapeFtsPhrase(value: string): string {
 function normalizeSearchText(input: string): string {
   return input
     .normalize('NFKC')
-    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u3164\u2800\p{Cc}]/gu, '')
+    .replace(/[\u115F\u1160\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u3164\uFFA0\u2800\p{Cc}\p{Cf}]/gu, '')
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase()
@@ -647,18 +647,32 @@ export class IridiumRepository {
 
       const existingFts = this.db
         .prepare(
-          'SELECT plain_text, forward_text, links_text, file_names FROM search_fts WHERE rowid = ?',
+          'SELECT plain_text FROM search_fts WHERE rowid = ?',
         )
-        .get<{
-          plain_text: string
-          forward_text: string
-          links_text: string
-          file_names: string
-        }>(rootMsgSeq)
+        .get<{ plain_text: string }>(rootMsgSeq)
+
+      // Rebuild links_text and file_names deterministically from DB tables so retries never duplicate FTS text
+      const allRootLinks = this.db
+        .prepare('SELECT url, domain, title, desc, kind FROM message_links WHERE msg_seq = ? ORDER BY id ASC')
+        .all<LinkInput>(rootMsgSeq)
+      const allRootMedia = this.db
+        .prepare(
+          `SELECT file_name, summary_hint FROM message_media
+           WHERE msg_seq = ?
+              OR forward_node_id IN (SELECT id FROM forward_nodes WHERE root_msg_seq = ?)
+           ORDER BY id ASC`,
+        )
+        .all<{ file_name: string | null; summary_hint: string | null }>(rootMsgSeq, rootMsgSeq)
 
       const nextForward = forwardTexts.join('\n')
-      const nextLinks = appendText(existingFts?.links_text ?? '', linkTexts.join('\n'))
-      const nextFiles = appendText(existingFts?.file_names ?? '', fileNames.join('\n'))
+      const nextLinks = buildLinksText(allRootLinks)
+      const nextFiles = buildFileNamesText(
+        allRootMedia.map((m, idx) => ({
+          segIndex: idx,
+          fileName: m.file_name,
+          summaryHint: m.summary_hint,
+        })),
+      )
 
       if (existingFts) {
         this.db
@@ -675,6 +689,22 @@ export class IridiumRepository {
              VALUES (?, '', ?, ?, ?)`,
           )
           .run(rootMsgSeq, nextForward, nextLinks, nextFiles)
+      }
+
+      // Sync root message capability flags when nested forward nodes contain links/media/files
+      const hasAnyLink = allRootLinks.length > 0 ? 1 : 0
+      const hasAnyMedia = allRootMedia.length > 0 ? 1 : 0
+      const hasAnyFile = allRootMedia.some((m) => Boolean(m.file_name)) ? 1 : 0
+      if (hasAnyLink || hasAnyMedia || hasAnyFile) {
+        this.db
+          .prepare(
+            `UPDATE messages
+             SET has_link = MAX(has_link, ?),
+                 has_media = MAX(has_media, ?),
+                 has_file = MAX(has_file, ?)
+             WHERE seq = ?`,
+          )
+          .run(hasAnyLink, hasAnyMedia, hasAnyFile, rootMsgSeq)
       }
 
       return { nodeIds, mediaPlaceholderIds }
@@ -788,6 +818,8 @@ export class IridiumRepository {
         const nextOcrText = input.ocrText !== undefined ? input.ocrText : existing.ocr_text
         const nextOcrStatus = input.ocrStatus !== undefined ? input.ocrStatus : existing.ocr_status
         const nextLastUsedAt = Math.max(existing.last_used_at, lastUsedAt)
+        const nextCategory: MediaCategory =
+          existing.category === 'avatar' || input.category === 'avatar' ? 'avatar' : input.category
 
         this.db
           .prepare(
@@ -799,7 +831,7 @@ export class IridiumRepository {
              WHERE sha256 = ?`,
           )
           .run(
-            input.category,
+            nextCategory,
             input.kind,
             nextMime,
             nextLocalPath,
@@ -1573,17 +1605,15 @@ export class IridiumRepository {
         .prepare(
           `SELECT m.seq
            FROM messages m
-           LEFT JOIN (
-             SELECT guild_id, msg_id, SUM(count) AS total_reactions
-             FROM reaction_counts
-             WHERE guild_id = ? AND count > 0
-             GROUP BY guild_id, msg_id
-           ) rc ON rc.guild_id = m.guild_id AND rc.msg_id = m.msg_id
            WHERE ${sampleWhere.join(' AND ')}
-           ORDER BY COALESCE(rc.total_reactions, 0) DESC, m.timestamp ASC, m.seq ASC
+           ORDER BY COALESCE((
+             SELECT SUM(rc.count)
+             FROM reaction_counts rc
+             WHERE rc.guild_id = m.guild_id AND rc.msg_id = m.msg_id AND rc.count > 0
+           ), 0) DESC, m.timestamp ASC, m.seq ASC
            LIMIT 3`,
         )
-        .all<{ seq: number }>(guildId, ...sampleParams)
+        .all<{ seq: number }>(...sampleParams)
 
       return {
         startTs,
@@ -1723,8 +1753,8 @@ export class IridiumRepository {
     if (!options?.includeBot) extraConds.push('is_bot = 0')
     const extraSql = extraConds.length > 0 ? `AND ${extraConds.join(' AND ')}` : ''
 
-    const beforeLimit = Math.max(0, Math.trunc(before))
-    const afterLimit = Math.max(0, Math.trunc(after))
+    const beforeLimit = Math.min(200, Math.max(0, Math.trunc(before)))
+    const afterLimit = Math.min(200, Math.max(0, Math.trunc(after)))
 
     const beforeRows =
       beforeLimit > 0
@@ -2407,6 +2437,30 @@ export class IridiumRepository {
          WHERE sha256 = ?`,
       )
       .run(sha256)
+  }
+
+  findOrphanChatMedia(): Array<{ sha256: string; local_path: string | null }> {
+    return this.db
+      .prepare(
+        `SELECT sha256, local_path
+         FROM media_assets
+         WHERE category = 'chat'
+           AND NOT EXISTS (
+             SELECT 1 FROM message_media mm WHERE mm.sha256 = media_assets.sha256
+           )`,
+      )
+      .all<{ sha256: string; local_path: string | null }>()
+  }
+
+  deleteMediaAssetBySha(sha256: string): void {
+    this.db.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT rowid FROM media_assets WHERE sha256 = ?')
+        .get<{ rowid: number }>(sha256)
+      if (!existing) return
+      this.db.prepare('DELETE FROM media_fts WHERE rowid = ?').run(existing.rowid)
+      this.db.prepare('DELETE FROM media_assets WHERE sha256 = ?').run(sha256)
+    })()
   }
 
   deleteOrphanChatMedia(): string[] {

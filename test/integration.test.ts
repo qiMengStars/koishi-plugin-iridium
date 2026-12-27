@@ -7,7 +7,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 const requireFromHere = createRequire(import.meta.url)
 const { Context } = requireFromHere('koishi') as { Context: new () => KoishiContext }
 const iridium = requireFromHere('../dist/index.js') as typeof import('../src/index')
-import { createMediaIngestHandler } from '../src/media/ingest'
+import { createMediaIngestHandler, isPrivateOrLoopbackUrl } from '../src/media/ingest'
+import { createPhase1JobHandlers } from '../src/jobs/workers'
 import { AsrTranscriber } from '../src/media/asr'
 import { VisionAnalyzer } from '../src/media/vision'
 import { detectMediaFormat } from '../src/media/transcode'
@@ -15,7 +16,7 @@ import { RetentionCleaner, type RetentionRepository } from '../src/retention/cle
 import { IridiumRepository } from '../src/db/repository'
 import { runMigrations } from '../src/db/migrations'
 import { SqliteDatabase } from '../src/db/sqlite'
-import { PermanentJobError } from '../src/jobs/queue'
+import { JobQueue, PermanentJobError } from '../src/jobs/queue'
 import { DEFAULT_CONFIG } from '../src/types'
 
 const tempDirs: string[] = []
@@ -475,6 +476,144 @@ describe('Koishi integration tests', () => {
     const res = await cleaner.runOnce(10 * 86_400_000)
     expect(res.expiredMediaEvicted).toBe(0)
     expect((await fs.stat(raceFile)).isFile()).toBe(true)
+
+    db.close()
+  })
+
+  it('guards Phase 2 review fixes: SSRF redirects/IPv6/fc2, avatar promotion, forward FTS retry, shutdown attempts', async () => {
+    // 1. SSRF: blocks IPv4-mapped IPv6, CGNAT, and ::, allows public fc2.com / fd.nl
+    expect(isPrivateOrLoopbackUrl('http://[::ffff:7f00:1]/x.png')).toBe(true)
+    expect(isPrivateOrLoopbackUrl('http://[::ffff:127.0.0.1]/x.png')).toBe(true)
+    expect(isPrivateOrLoopbackUrl('http://100.64.1.1/x.png')).toBe(true)
+    expect(isPrivateOrLoopbackUrl('http://[::]/x.png')).toBe(true)
+    expect(isPrivateOrLoopbackUrl('https://fc2.com/pic.jpg')).toBe(false)
+    expect(isPrivateOrLoopbackUrl('https://fd.nl/pic.jpg')).toBe(false)
+
+    // 2. SSRF manual redirect blocking 302 -> 127.0.0.1
+    const mediaDir = await makeTempDir()
+    const failedIds: number[] = []
+    const ingest = createMediaIngestHandler({
+      config: {
+        mediaDir,
+        media: { ...DEFAULT_CONFIG.media, allowPrivateUrls: false },
+        vision: { enabled: false, triggerMode: 'all' },
+        asr: { enabled: false },
+        analyzeBotMedia: false,
+      },
+      repo: {
+        getMediaAsset: () => null,
+        upsertMediaAsset: vi.fn(),
+        linkMessageMedia: vi.fn(),
+        markMessageMediaFailed: (id) => failedIds.push(id),
+      },
+      fetchFn: vi.fn(async () => new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/secret' } })) as unknown as typeof fetch,
+    })
+    await expect(
+      ingest(
+        {
+          mediaRefId: 42,
+          guildId: 'g1',
+          kind: 'image',
+          sourceUrl: 'https://example.com/start.jpg',
+          isBot: false,
+          selfId: 'b',
+          timestamp: Date.now(),
+        },
+        { id: 1, priority: 0, type: 'media_ingest', payload_json: '{}', status: 'running', attempts: 1, run_after: 0, last_error: null },
+      ),
+    ).rejects.toBeInstanceOf(PermanentJobError)
+    expect(failedIds).toEqual([42])
+
+    // 3. Shared SHA-256 avatar promotion & chat non-downgrade
+    const db = new SqliteDatabase(':memory:')
+    runMigrations(db)
+    const repo = new IridiumRepository(db)
+    const imgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const cryptoMod = await import('node:crypto')
+    const sharedSha = cryptoMod.createHash('sha256').update(imgBytes).digest('hex')
+    repo.upsertMediaAsset({
+      sha256: sharedSha,
+      category: 'chat',
+      kind: 'image',
+      mime: 'image/png',
+      localPath: 'sh/ar/shared.png',
+      fileStatus: 'stored',
+      sizeBytes: imgBytes.length,
+    })
+    const handlers = createPhase1JobHandlers({
+      getClient: () => ({ getForwardMsg: async () => ({ messages: [] }), getMsg: async () => ({}) }) as never,
+      parseMessage: () => ({ segments: [], plainText: '' }),
+      repo: {
+        insertForwardNodes: () => 0,
+        updateReplySnapshot: vi.fn(),
+        getMediaAsset: (s) => repo.getMediaAsset(s),
+        upsertMediaAsset: (a) => repo.upsertMediaAsset({ ...a, createdAt: a.now, lastUsedAt: a.now }),
+        upsertAvatarHistory: (t, id, s, ts) => repo.upsertAvatarHistory(t, id, s, ts),
+      },
+      mediaDir,
+      fetchFn: vi.fn(async () => new Response(imgBytes, { status: 200, headers: { 'content-type': 'image/png' } })) as unknown as typeof fetch,
+    })
+    await handlers.avatar_check!(
+      { entityType: 'user', entityId: 'u1', timestamp: 1000 },
+      { id: 1, priority: 0, type: 'avatar_check', payload_json: '{}', status: 'running', attempts: 1, run_after: 0, last_error: null },
+      new AbortController().signal,
+    )
+    expect(repo.getMediaAsset(sharedSha)?.category).toBe('avatar')
+    repo.upsertMediaAsset({ sha256: sharedSha, category: 'chat', kind: 'image', fileStatus: 'stored' })
+    expect(repo.getMediaAsset(sharedSha)?.category).toBe('avatar')
+
+    // 4. insertForwardNodes retry does NOT duplicate FTS links_text and updates root flags
+    const root = repo.ingestMessage({
+      guildId: 'g1',
+      msgId: 'fwd-r',
+      channelId: 'g1',
+      selfId: 'b',
+      userId: 'u1',
+      timestamp: 1000,
+      segments: [{ type: 'forward', forward_id: 'f1' }],
+      plainText: '[合并转发]',
+      hasForward: true,
+    })
+    const fwdNodes = [
+      {
+        parentIndex: null,
+        forwardId: 'f1',
+        depth: 0,
+        nodeIndex: 0,
+        senderId: 'u2',
+        senderName: 'Carol',
+        segments: [{ type: 'text' as const, text: 'https://github.com/koishijs/koishi' }],
+        plainText: 'https://github.com/koishijs/koishi',
+        timestamp: 1000,
+        links: [{ url: 'https://github.com/koishijs/koishi', domain: 'github.com', title: 'UniqueRepoTitle', kind: 'url' as const }],
+        mediaPlaceholders: [{ segIndex: 0, fileName: 'spec.pdf' }],
+      },
+    ]
+    repo.insertForwardNodes(root.seq, fwdNodes)
+    repo.insertForwardNodes(root.seq, fwdNodes)
+    const ftsRow = db.prepare('SELECT links_text, file_names FROM search_fts WHERE rowid = ?').get<{ links_text: string; file_names: string }>(root.seq)
+    expect((ftsRow?.links_text.split('UniqueRepoTitle').length ?? 1) - 1).toBe(1)
+    expect((ftsRow?.file_names.split('spec.pdf').length ?? 1) - 1).toBe(1)
+    const rootRow = db.prepare('SELECT has_link, has_media, has_file FROM messages WHERE seq = ?').get<{ has_link: number; has_media: number; has_file: number }>(root.seq)
+    expect(rootRow).toEqual({ has_link: 1, has_media: 1, has_file: 1 })
+
+    // 5. JobQueue shutdown interruption decrements attempts back
+    const q = new JobQueue({
+      db,
+      handlers: {
+        reply_backfill: async (_p, _j, signal) => {
+          await new Promise((_res, rej) => {
+            signal?.addEventListener('abort', () => rej(new Error('aborted')))
+          })
+        },
+      },
+    })
+    const jid = q.enqueue('reply_backfill', { seq: 1, guildId: 'g1', replyToMsgId: 'm1' })
+    q.start()
+    await wait(30)
+    await q.stop(1000)
+    const jobRow = db.prepare('SELECT status, attempts FROM jobs WHERE id = ?').get<{ status: string; attempts: number }>(jid)
+    expect(jobRow).toEqual({ status: 'pending', attempts: 0 })
 
     db.close()
   })

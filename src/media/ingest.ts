@@ -1,4 +1,6 @@
 import crypto from 'node:crypto'
+import dns from 'node:dns'
+import net from 'node:net'
 import path from 'node:path'
 import { PermanentJobError, type JobHandler, type JobQueueLogger } from '../jobs/queue'
 import { atomicWriteFile, getShardedMediaPath } from '../jobs/workers'
@@ -78,6 +80,7 @@ export interface MediaIngestDeps {
   ): void
   emitMediaReady?(event: MediaReadyEvent): void
   fetchFn?: typeof globalThis.fetch
+  dnsLookupFn?: (hostname: string) => Promise<string[]>
   sharpFn?: SharpLike | null
   semaphore?: AsyncSemaphore
   logger?: JobQueueLogger
@@ -113,6 +116,39 @@ function isHttpUrl(value: string | null | undefined): value is string {
   return /^https?:\/\//i.test(value.trim())
 }
 
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number(p))
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
+  const [a, b] = parts
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  return false
+}
+
+function isPrivateIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase()
+  const ver = net.isIP(ip)
+  if (ver === 4) return isPrivateIpv4(ip)
+  if (ver === 6) {
+    if (ip === '::' || ip === '::1') return true
+    const dotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip)
+    if (dotted) return isPrivateIpv4(dotted[1])
+    const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip)
+    if (hexMapped) {
+      const hi = Number.parseInt(hexMapped[1], 16)
+      const lo = Number.parseInt(hexMapped[2], 16)
+      return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`)
+    }
+    if (/^f[cd][0-9a-f]{0,2}:/.test(ip)) return true
+    if (/^fe[89ab][0-9a-f]?:/.test(ip)) return true
+    return false
+  }
+  return false
+}
+
 export function isPrivateOrLoopbackUrl(urlStr: string): boolean {
   let parsed: URL
   try {
@@ -120,21 +156,11 @@ export function isPrivateOrLoopbackUrl(urlStr: string): boolean {
   } catch {
     return true
   }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return true
   const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
   if (!host) return true
   if (host === 'localhost' || host.endsWith('.localhost')) return true
-  if (host === '::1' || host === '0.0.0.0') return true
-  if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) return true
-
-  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
-  if (ipv4) {
-    const a = Number(ipv4[1])
-    const b = Number(ipv4[2])
-    if (a === 0 || a === 10 || a === 127) return true
-    if (a === 169 && b === 254) return true
-    if (a === 172 && b >= 16 && b <= 31) return true
-    if (a === 192 && b === 168) return true
-  }
+  if (net.isIP(host) !== 0) return isPrivateIp(host)
   return false
 }
 
@@ -301,12 +327,39 @@ export function createMediaIngestHandler(deps: MediaIngestDeps): JobHandler<Medi
       throw new PermanentJobError('No downloadable URL for media', 404)
     }
 
-    if (!deps.config.media.allowPrivateUrls && isPrivateOrLoopbackUrl(targetUrl)) {
-      deps.repo.markMessageMediaFailed(payload.mediaRefId)
-      throw new PermanentJobError(`Blocked private/loopback media URL: ${targetUrl}`, 403)
+    const maxRedirects = 5
+    const useDnsCheck = !deps.config.media.allowPrivateUrls && (Boolean(deps.dnsLookupFn) || !deps.fetchFn)
+    const dnsLookup =
+      deps.dnsLookupFn ??
+      (async (hostname: string) => {
+        const rows = await dns.promises.lookup(hostname, { all: true })
+        return rows.map((r) => r.address)
+      })
+
+    const validateUrlTarget = async (urlToCheck: string): Promise<void> => {
+      if (deps.config.media.allowPrivateUrls) return
+      if (isPrivateOrLoopbackUrl(urlToCheck)) {
+        deps.repo.markMessageMediaFailed(payload.mediaRefId)
+        throw new PermanentJobError(`Blocked private/loopback media URL: ${urlToCheck}`, 403)
+      }
+      if (!useDnsCheck) return
+      const parsedHost = new URL(urlToCheck).hostname.replace(/^\[|\]$/g, '').toLowerCase()
+      if (net.isIP(parsedHost) !== 0) return
+      let resolvedIps: string[]
+      try {
+        resolvedIps = await dnsLookup(parsedHost)
+      } catch {
+        return
+      }
+      if (resolvedIps.some((ip) => isPrivateIp(ip))) {
+        deps.repo.markMessageMediaFailed(payload.mediaRefId)
+        throw new PermanentJobError(`Blocked DNS-resolved private media URL: ${urlToCheck}`, 403)
+      }
     }
 
-    // Download with timeout, abort signal & size cap
+    await validateUrlTarget(targetUrl)
+
+    // Download with timeout, abort signal, manual redirect validation & size cap
     const { signal, cleanup } = combineAbortSignals(
       externalSignal,
       deps.config.media.downloadTimeoutMs ?? 30_000,
@@ -314,7 +367,27 @@ export function createMediaIngestHandler(deps: MediaIngestDeps): JobHandler<Medi
     let rawData: Buffer
     let contentType: string | null
     try {
-      const response = await fetchFn(targetUrl, { signal })
+      let currentUrl = targetUrl
+      let response: Response | null = null
+      for (let hop = 0; hop <= maxRedirects; hop += 1) {
+        const res = await fetchFn(currentUrl, { signal, redirect: 'manual' })
+        if (res.status >= 300 && res.status < 400) {
+          const location = res.headers.get('location')
+          if (!location || hop === maxRedirects) {
+            deps.repo.markMessageMediaFailed(payload.mediaRefId)
+            throw new PermanentJobError(`Media redirect blocked or exceeded limit (${res.status})`, 403)
+          }
+          currentUrl = new URL(location, currentUrl).toString()
+          await validateUrlTarget(currentUrl)
+          continue
+        }
+        response = res
+        break
+      }
+      if (!response) {
+        deps.repo.markMessageMediaFailed(payload.mediaRefId)
+        throw new PermanentJobError('Media download produced no response', 502)
+      }
       if (!response.ok) {
         if (response.status === 403 || response.status === 404 || response.status === 410) {
           deps.repo.markMessageMediaFailed(payload.mediaRefId)
@@ -395,8 +468,8 @@ export function createMediaIngestHandler(deps: MediaIngestDeps): JobHandler<Medi
 
     deps.repo.upsertMediaAsset({
       sha256,
-      category: 'chat',
-      kind: payload.kind,
+      category: existing?.category === 'avatar' ? 'avatar' : 'chat',
+      kind: existing?.category === 'avatar' ? existing.kind : payload.kind,
       mime,
       localPath: relativePath,
       fileStatus: 'stored',

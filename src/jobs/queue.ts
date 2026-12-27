@@ -363,7 +363,13 @@ export class JobQueue {
       if (this.stopping && this.stopController.signal.aborted) {
         this.safeDbWrite(() => {
           this.db
-            .prepare(`UPDATE jobs SET status = 'pending', last_error = ? WHERE id = ?`)
+            .prepare(
+              `UPDATE jobs
+               SET status = 'pending',
+                   attempts = MAX(0, attempts - 1),
+                   last_error = ?
+               WHERE id = ?`,
+            )
             .run(`Interrupted by shutdown: ${errorText}`, job.id)
         })
         return

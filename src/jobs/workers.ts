@@ -447,7 +447,7 @@ export function createPhase1JobHandlers(deps: WorkerDeps): Partial<Record<JobTyp
     const ts = normalizeTimestampMs(payload.timestamp, nowMs)
 
     const existing = deps.repo.getMediaAsset(sha256)
-    if (!existing) {
+    if (!existing || existing.file_status !== 'stored') {
       const processed = deps.processAvatarImage
         ? await deps.processAvatarImage(data, contentType)
         : { ...detectImageFormat(data, contentType), buffer: data, width: null, height: null }
@@ -458,7 +458,7 @@ export function createPhase1JobHandlers(deps: WorkerDeps): Partial<Record<JobTyp
       deps.repo.upsertMediaAsset({
         sha256,
         category: 'avatar',
-        kind: 'avatar',
+        kind: existing?.kind ?? 'avatar',
         mime: processed.mime,
         localPath: relativePath,
         fileStatus: 'stored',
@@ -474,9 +474,28 @@ export function createPhase1JobHandlers(deps: WorkerDeps): Partial<Record<JobTyp
         category: 'avatar',
         fileStatus: 'stored',
       })
+    } else if (existing.category !== 'avatar') {
+      // Promote shared chat asset to avatar so retention cleanup never evicts it
+      deps.repo.upsertMediaAsset({
+        sha256,
+        category: 'avatar',
+        kind: existing.kind,
+        mime: existing.mime,
+        localPath: existing.local_path,
+        fileStatus: existing.file_status,
+        sizeBytes: existing.size_bytes,
+        width: existing.width,
+        height: existing.height,
+        now: ts,
+      })
     }
 
     deps.repo.upsertAvatarHistory(payload.entityType, payload.entityId, sha256, ts)
+    if (avatarThrottle.size > 2000 && avatarCheckIntervalMs > 0) {
+      for (const [k, seenAt] of avatarThrottle) {
+        if (nowMs - seenAt >= avatarCheckIntervalMs) avatarThrottle.delete(k)
+      }
+    }
     avatarThrottle.set(key, nowMs)
   }
 
