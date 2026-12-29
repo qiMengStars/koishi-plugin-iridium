@@ -1,5 +1,8 @@
 # koishi-plugin-iridium
 
+> [!NOTE]
+> Pure vibe coding.
+
 QQ / OneBot v11 群聊记录持久化与媒体归档服务，向其他 Koishi 插件提供 `ctx.iridium` 查询接口。纯后台运行，不注册群聊指令，也不会主动发送消息。
 
 ## 功能
